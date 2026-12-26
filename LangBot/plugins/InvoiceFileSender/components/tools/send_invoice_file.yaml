@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: Tool
+metadata:
+  name: send_invoice_file
+  label:
+    en_US: Send Invoice File
+    zh_Hans: 发送发票文件
+  description:
+    en_US: Send a local invoice PDF or OFD file to the current chat as a real file attachment.
+    zh_Hans: 把本地发票 PDF 或 OFD 文件作为真实文件发送给当前聊天对象。
+spec:
+  parameters:
+    type: object
+    properties:
+      file_path:
+        type: string
+        description: Absolute local path of the PDF or OFD file, e.g. <INSTALL_ROOT>\invoice-files\2026-12\<INVOICE_NO>.pdf
+      caption:
+        type: string
+        description: Optional short text shown above the file, e.g. 发票已开好，请查收。
+    required:
+      - file_path
+  llm_prompt: >-
+    Send the invoice PDF/OFD at the given absolute local path to the current chat as a real file.
+    Use this immediately after an invoice is issued so the customer receives the actual file.
+    Never paste a local path or local HTML link into the reply text; call this tool instead.
+execution:
+  python:
+    path: send_invoice_file.py
+    attr: SendInvoiceFileTool

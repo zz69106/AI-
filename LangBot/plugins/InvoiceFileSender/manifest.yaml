@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Plugin
+metadata:
+  author: invoice-stack
+  name: InvoiceFileSender
+  repository: https://example.local/langbot/invoice-file-sender
+  version: 0.2.6
+  compatibility:
+    langbot:
+      min: 4.12.0
+  description:
+    en_US: Attach local invoice PDF/OFD files and QR images to the final outgoing reply.
+    zh_Hans: 把本地发票 PDF/OFD 和认证二维码追加到最终回复消息链中发出。
+  label:
+    en_US: Invoice File Sender
+    zh_Hans: 发票文件发送
+spec:
+  config: []
+  components:
+    EventListener:
+      fromDirs:
+        - path: components/events/
+          maxDepth: 1
+    Tool:
+      fromDirs:
+        - path: components/tools/
+          maxDepth: 1
+execution:
+  python:
+    path: main.py
+    attr: InvoiceFileSender

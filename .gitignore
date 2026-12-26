@@ -1,0 +1,60 @@
+# ============================================================
+# 历史基线（legacy-baseline）忽略规则
+# 原则：凡是运行期会产生、且可能含企业/客户/发票信息的文件，一律不入库
+# ============================================================
+
+# ---------- 日志 ----------
+*.log
+logs/
+startup.log
+received.jsonl
+*.jsonl
+
+# ---------- 调试产物与截图（可能含企业名、税号、发票内容） ----------
+dump/
+dumps/
+screenshots/
+*.pdftmp.html
+*截图*.png
+*_screen.png
+*-screenshot*.png
+
+# ---------- 凭据 / 登录态（绝不入库） ----------
+credentials*.json
+credentials.local.json
+*.credentials.json
+chrome_profile/
+cookies*.json
+auth_state*.json
+.env
+.env.*
+secrets.*
+
+# ---------- 数据库 ----------
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+langbot.db
+
+# ---------- 发票与业务数据 ----------
+invoice-files/
+invoice-workspace/
+*.pdf
+*.ofd
+*.lbpkg
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# ---------- 编辑器 / 操作系统 ----------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

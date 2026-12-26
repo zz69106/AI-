@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: EventListener
+metadata:
+  name: invoice_reply_listener
+  label:
+    en_US: Invoice Reply Listener
+    zh_Hans: 发票回复附件
+  description:
+    en_US: Append queued invoice files to the outgoing reply message chain.
+    zh_Hans: 把已登记的发票文件追加到即将发出的回复消息链中。
+spec:
+execution:
+  python:
+    path: invoice_reply_listener.py
+    attr: InvoiceReplyListener
