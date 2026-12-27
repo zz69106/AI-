@@ -269,17 +269,32 @@ class InvoicePipeline:
         now = self._now()
         with self.db.transaction() as tx:
             task = self.tasks.load(tx, task_id)
-            org = self.orgs.get(tx, self.settings.tenant_id, org_id)
+            org = self.orgs.get_any(tx, self.settings.tenant_id, org_id)
             if org is None:
                 raise AppError("INV-2004", f"主体 {org_id} 不在本机构清单内", doc_ref="§2.6")
+            if org["status"] != "active":
+                raise AppError(
+                    "ORG_INACTIVE",
+                    f"主体 {org_id} 已停用，不能作为开票主体（历史任务仍可查看，不受影响）",
+                    doc_ref="§2.6",
+                )
             if task["state"] != "NEED_ORG":
                 raise AppError(
                     "INV-2003", f"任务 {task_id} 当前状态 {task['state']}，不允许出点选凭证", doc_ref="§3.7"
                 )
+            selected_by = user_id or task["initiator_user_id"]
+            if not self.orgs.may_select(
+                tx, self.settings.tenant_id, user_id=selected_by, org_id=org_id
+            ):
+                raise AppError(
+                    "ORG_NOT_GRANTED",
+                    f"{selected_by} 未获主体 {org_id} 的授权（授权已撤销或从未授予），不能选择该主体",
+                    doc_ref="§2.6",
+                )
             ticket = {
                 "schema_version": "org_select_ticket/1",
                 "ticket_id": base64.urlsafe_b64encode(secrets.token_bytes(24)).decode().rstrip("="),
-                "user_id": user_id or task["initiator_user_id"],
+                "user_id": selected_by,
                 "task_ref": task_id,
                 "org_id": org_id,
                 "tenant_id": self.settings.tenant_id,

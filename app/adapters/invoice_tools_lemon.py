@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
 
+from app.domain.tax_no import USCC_CHARS, check_uscc
 from contracts.validator import normalize_buyer_tax_no
 
 from app.adapters.invoice_tools_stub import TOOL_SPECS, ToolResult
@@ -38,10 +39,7 @@ PROVIDER = "lemon-cli"
 QUOTE_PREFIX = "LM-Q-"
 INVOICE_TYPES = ("数电普票", "数电专票")
 
-# GB 32100-2015 统一社会信用代码：字符集与加权因子（I/O/S/V/Z 不在字符集内）
-USCC_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY"
-USCC_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
-
+# GB 32100-2015 校验位实现与字符集统一放在 ``app.domain.tax_no``（主体清单入库与查客户共用一份）。
 #: 官方 CLI 查询企业只有 ``--query`` 一个入参（名称或税号都走这里）。
 #: ``search_customer`` 与 ``get_customer`` 共用同一形状，不另猜 ``--uscc`` / ``--id``。
 _ENTERPRISE_SEARCH = ("issue-search-enterprise", "--query")
@@ -83,24 +81,6 @@ _LIST_KEYS = (
     "data",
     "result",
 )
-
-
-def check_uscc(tax_no: str) -> tuple[bool, str]:
-    """GB 32100 校验位校验；``(True, "ok")`` 表示合法。
-
-    这是"查税号"能力里唯一不依赖网络的硬校验：税号不合法就不要继续开票。
-    """
-    text = "".join(str(tax_no or "").split()).upper()
-    if len(text) != 18:
-        return False, f"长度应为 18 位，实际 {len(text)} 位"
-    for char in text:
-        if char not in USCC_CHARS:
-            return False, f"含非法字符 {char!r}（I/O/S/V/Z 不在字符集内）"
-    total = sum(USCC_CHARS.index(text[i]) * USCC_WEIGHTS[i] for i in range(17))
-    expect = USCC_CHARS[(31 - total % 31) % 31]
-    if text[17] != expect:
-        return False, f"校验位不匹配：期望 {expect}，实际 {text[17]}"
-    return True, "ok"
 
 
 def _norm_tax_no(value: Any) -> str:

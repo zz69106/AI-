@@ -12,6 +12,7 @@ import json
 import logging
 import secrets
 import sys
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -175,6 +176,232 @@ def cmd_lemon_tool(args: argparse.Namespace) -> int:
             }
         )
         return 0 if result.ok else 1
+    finally:
+        app.close()
+
+
+# --- 主体清单与授权（S6：没有管理页也能把一家新企业接进来）---------------------
+#
+# 三条入口：org-list / org-add / org-disable 管"能开给哪几家"，
+# grant-list / grant-add / grant-revoke 管"谁能选哪家"。
+# 主体是运行数据，不是配置——所以这些命令只动运行库，不写 config。
+
+
+def _display_width(text: str) -> int:
+    """终端列宽（中文算 2 列），只为对齐好看，不参与任何判定。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+
+def _pad(text: str, width: int) -> str:
+    text = str(text)
+    return text + " " * max(width - _display_width(text), 0)
+
+
+def _print_table(headers: tuple[str, ...], rows: list[tuple]) -> None:
+    widths = [_display_width(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], _display_width(cell))
+    print("  ".join(_pad(header, widths[i]) for i, header in enumerate(headers)).rstrip())
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(_pad(cell, widths[i]) for i, cell in enumerate(row)).rstrip())
+
+
+def cmd_org_list(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        with app.db.transaction() as tx:
+            tenant_id = app.settings.tenant_id
+            rows = app.orgs.list(tx, tenant_id, include_inactive=args.include_inactive)
+            grants_on = app.orgs.grants_configured(tx, tenant_id)
+        if not rows:
+            print("主体清单为空：先用 org-add --name --tax-no 添加第一家主体。")
+            return 0
+        _print_table(
+            ("org_id", "名称", "税号", "状态", "默认票种"),
+            [
+                (
+                    row["org_id"],
+                    row["seller_name"],
+                    row["seller_tax_no"],
+                    row["status"],
+                    row["default_invoice_type"] or "—",
+                )
+                for row in rows
+            ],
+        )
+        print()
+        print(f"共 {len(rows)} 家；停用主体不会被选为开票主体，历史任务照常可查。")
+        print(
+            "按人授权：已启用（只有有效授权的人员能选）"
+            if grants_on
+            else "按人授权：未启用（本机构 active 主体都可选；执行过一次 grant-add 后自动进入严格模式）"
+        )
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_org_add(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        with app.db.transaction() as tx:
+            row = app.orgs.add(
+                tx,
+                tenant_id=app.settings.tenant_id,
+                seller_name=args.name,
+                seller_tax_no=args.tax_no,
+                default_invoice_type=args.default_invoice_type,
+                now=now,
+            )
+            app.ledger.audit(
+                tx,
+                at=now,
+                actor=args.by,
+                action="org.add",
+                outcome="ok",
+                lane="system",
+                object_type="org_catalog",
+                object_id=row["org_id"],
+                detail={"status": row["status"], "reactivated": row["reactivated"]},
+            )
+        action = "已重新启用" if row["reactivated"] else "已新增"
+        print(f"{action}：{row['org_id']}　{row['seller_name']}")
+        print(f"状态：active　默认票种：{row['default_invoice_type'] or '—'}")
+        print("org_id 写入后不可变（换主体只能整单作废重开），后续请一直引用这个号。")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_org_disable(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        with app.db.transaction() as tx:
+            row = app.orgs.disable(tx, tenant_id=app.settings.tenant_id, org_id=args.org_id, now=now)
+            app.ledger.audit(
+                tx,
+                at=now,
+                actor=args.by,
+                action="org.disable",
+                outcome="ok",
+                lane="system",
+                object_type="org_catalog",
+                object_id=row["org_id"],
+                detail={"changed": row["changed"], "status": row["status"]},
+            )
+        if row["changed"]:
+            print(f"已停用：{row['org_id']}　{row['seller_name']}")
+            print("停用是逻辑下线，不删数据：已开出的任务仍能显示主体名称与税号。")
+        else:
+            print(f"已是停用状态：{row['org_id']}　{row['seller_name']}（本次未改动）")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_grant_list(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        with app.db.transaction() as tx:
+            tenant_id = app.settings.tenant_id
+            rows = app.orgs.grant_list(
+                tx, tenant_id, user_id=args.user_id, include_revoked=args.include_revoked
+            )
+            grants_on = app.orgs.grants_configured(tx, tenant_id)
+        if not rows:
+            print("没有匹配的授权记录：用 grant-add --user-id --org-id 授权别人选主体。")
+            print(
+                "按人授权：已启用（历史授权记录仍在，未出现在上表的人员不能选）"
+                if grants_on
+                else "按人授权：未启用（本机构 active 主体都可选）。"
+            )
+            return 0
+        _print_table(
+            ("user_id", "org_id", "主体名称", "主体状态", "授权人", "授权时间", "撤销时间"),
+            [
+                (
+                    row["user_id"],
+                    row["org_id"],
+                    row["seller_name"] or "（主体已不在清单）",
+                    row["org_status"] or "—",
+                    row["granted_by"],
+                    row["granted_at"],
+                    row["revoked_at"] or "—",
+                )
+                for row in rows
+            ],
+        )
+        print()
+        print("按人授权：已启用，未出现在上表（或已撤销）的人员不能选中该主体。" if grants_on else "按人授权：未启用。")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_grant_add(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        with app.db.transaction() as tx:
+            result = app.orgs.grant_add(
+                tx,
+                tenant_id=app.settings.tenant_id,
+                user_id=args.user_id,
+                org_id=args.org_id,
+                granted_by=args.by,
+                now=now,
+            )
+            app.ledger.audit(
+                tx,
+                at=now,
+                actor=args.by,
+                action="grant.add",
+                outcome="ok",
+                lane="system",
+                object_type="staff_org_grant",
+                object_id=f"{result['user_id']}@{result['org_id']}",
+                detail={"created": result["created"]},
+            )
+        if result["created"]:
+            print(f"已授权：{result['user_id']} → {result['org_id']}（授权人 {result['granted_by']}）")
+            print("此后本机构进入按人授权模式：没有有效授权的人员不能选中该主体。")
+        else:
+            print(f"已存在有效授权：{result['user_id']} → {result['org_id']}（重复授权幂等，未新增行）")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_grant_revoke(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        with app.db.transaction() as tx:
+            result = app.orgs.grant_revoke(
+                tx,
+                tenant_id=app.settings.tenant_id,
+                user_id=args.user_id,
+                org_id=args.org_id,
+                revoked_by=args.by,
+                now=now,
+            )
+            app.ledger.audit(
+                tx,
+                at=now,
+                actor=args.by,
+                action="grant.revoke",
+                outcome="ok",
+                lane="system",
+                object_type="staff_org_grant",
+                object_id=f"{result['user_id']}@{result['org_id']}",
+                detail={"revoked_at": result["revoked_at"]},
+            )
+        print(f"已撤销：{result['user_id']} → {result['org_id']}，即刻不能再选中该主体。")
+        return 0
     finally:
         app.close()
 
@@ -430,6 +657,62 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--config", required=True)
         p.add_argument("--key-file")
         p.set_defaults(func=func)
+
+    p = sub.add_parser("org-list", help="列开票主体（org_id / 名称 / 税号 / 状态 / 默认票种）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument(
+        "--include-inactive",
+        action="store_true",
+        help="连已停用的主体一起列出（默认只看 active）",
+    )
+    p.set_defaults(func=cmd_org_list)
+
+    p = sub.add_parser("org-add", help="新增开票主体（税号过 GB 32100 校验位，重复税号拒绝）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--name", required=True, help="销方全称（与营业执照一致）")
+    p.add_argument("--tax-no", required=True, help="统一社会信用代码（18 位）")
+    p.add_argument(
+        "--default-invoice-type",
+        default=None,
+        choices=("数电普票", "数电专票"),
+        help="默认票种；不填则在开票时按用户指令走",
+    )
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_org_add)
+
+    p = sub.add_parser("org-disable", help="停用开票主体（逻辑下线，不物理删除）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--org-id", required=True)
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_org_disable)
+
+    p = sub.add_parser("grant-list", help="列按人授权（staff_org_grant）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--user-id", default=None, help="只看某个人的授权")
+    p.add_argument(
+        "--include-revoked", action="store_true", help="连已撤销的授权一起列出（默认只看有效）"
+    )
+    p.set_defaults(func=cmd_grant_list)
+
+    p = sub.add_parser("grant-add", help="给某人授权某个主体（重复授权幂等）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--user-id", required=True, help="企微 userid")
+    p.add_argument("--org-id", required=True)
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_grant_add)
+
+    p = sub.add_parser("grant-revoke", help="撤销某人对某个主体的授权（立刻不可选）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--user-id", required=True, help="企微 userid")
+    p.add_argument("--org-id", required=True)
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_grant_revoke)
 
     p = sub.add_parser("demo", help="把一条消息走完主链路（模型 → 建单 → 到 AWAIT_CONFIRM）")
     p.add_argument("--config", required=True)
