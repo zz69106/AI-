@@ -169,6 +169,37 @@ class TaskRepo:
             raise LookupError(f"任务不存在：{task_id}")
         return dict(row)
 
+    def pending_org_tasks(
+        self, tx: sqlite3.Connection, *, tenant_id: str, user_id: str
+    ) -> list[dict[str, Any]]:
+        """本人发起的「主体待定」任务，按最近更新排序（单聊取候选用）。
+
+        只按 ``initiator_user_id`` 过滤：单聊没有 chatid，会话隔离靠发起人；
+        群里发起、单聊选序号的同一人也能取到自己的任务。
+        """
+        rows = tx.execute(
+            """
+            SELECT task_id, chat_id, chat_type, org_pending_json, updated_at, created_at
+              FROM invoice_task
+             WHERE tenant_id = ? AND initiator_user_id = ? AND state = 'NEED_ORG'
+             ORDER BY updated_at DESC, created_at DESC
+            """,
+            (tenant_id, user_id),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            raw = row["org_pending_json"]
+            result.append(
+                {
+                    "task_id": row["task_id"],
+                    "chat_id": row["chat_id"],
+                    "chat_type": row["chat_type"],
+                    "updated_at": row["updated_at"],
+                    "org_pending": json.loads(raw) if raw else {},
+                }
+            )
+        return result
+
     def next_seq(self, tx: sqlite3.Connection, task_id: str) -> int:
         row = tx.execute(
             "SELECT COALESCE(MAX(seq), 0) AS seq FROM state_transition WHERE task_id = ?", (task_id,)

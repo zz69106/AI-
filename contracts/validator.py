@@ -789,16 +789,6 @@ def _session_event_issues(payload: Mapping[str, Any]) -> list[Issue]:
                 "§3.1",
             )
         )
-    chat_type = payload.get("chat_type")
-    if isinstance(chat_type, str) and chat_type != "group":
-        issues.append(
-            _issue(
-                "SESSION_CHAT_TYPE_REJECTED",
-                "/chat_type",
-                f"一期只接受 group，chat_type={chat_type} 一律拒收",
-                "§3.1",
-            )
-        )
     attachments = payload.get("attachments")
     if isinstance(attachments, list) and attachments:
         issues.append(

@@ -17,6 +17,8 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S4 真只读工具：[docs/S4-真只读工具.md](docs/S4-真只读工具.md)
 - S6 开票主体管理 CLI：[docs/S6-开票主体管理.md](docs/S6-开票主体管理.md)
 - S6 本机看板（路线图 §2.10）：[docs/S6-本机看板.md](docs/S6-本机看板.md)
+- S7 群 / 单聊 → 开票主体匹配库：[docs/S7-群与单聊主体绑定.md](docs/S7-群与单聊主体绑定.md)
+- S8 单聊入口放开（T-6 通过后）：[docs/S8-单聊入口.md](docs/S8-单聊入口.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
@@ -26,7 +28,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 265 passed
+python -m pytest -q tests                            # 288 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
@@ -68,7 +70,8 @@ python -m app.cli serve-wecom --config var/dev.config.json --key-file var/dev.co
 
 - 真实帧 → 扁平帧 → `SessionGateway.ingest`，不绕过契约校验与状态机；
 - `msg_ledger` 以 `msgid` 为幂等键，重投只处理一次、只回一条；
-- 单聊 `chatid` 为空是官方协议正常形态，按 `chat_type=single` 走既有"一期只接群聊"策略拒收；
+- 单聊 `chatid` 为空是官方协议正常形态；S8 起单聊不再拒收，进入正常解析，
+  会话键取 `user_id`（见 [docs/S8-单聊入口.md](docs/S8-单聊入口.md)）；
 - 只发单帧 `finish=True` 被动回复，不开启流式中间帧；
 - 原样保留 `disconnected_event` 语义：同一机器人新连接踢掉旧连接时停止自动重连并退出，避免互踢。
 

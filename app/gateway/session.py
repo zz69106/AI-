@@ -5,12 +5,21 @@ S2 起车道判定只由模型 tool call 决定（路线图 §2.9）：
 - 模型没有发起 tool call → 闲聊车道，**不建任务、不加锁**；
 - 模型发起 tool call → 开票车道，槽位齐全建 ``NEED_ORG``，缺槽位建 ``NEED_CLARIFY``；
 - 模型编造客户事实 / 模型或工具失败 → 拦下并原样转述，不写任务。
+
+S8 起单聊不再一律拒收（T-6 真机已确认单聊能收能回）。单聊与群聊的差别只有三点：
+
+- 单聊没有 ``chatid``（企微协议正常形态），会话键取 ``user_id``；
+- 单聊里存在本人 pending 主体候选时，任意内容先列候选、回序号即出票兑换；
+- 单聊里没有 pending 时，与群聊一样走模型正常解析（闲聊 / 开票指令）。
+
+群里永远不列候选名单这条硬规则不变。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -21,16 +30,33 @@ from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.gateway.reply import Reply, ReplySink
 from app.orchestrator.intent import IntentResolver
-from app.orchestrator.pipeline import InvoicePipeline
+from app.orchestrator.pipeline import ORG_PENDING_MINUTES, InvoicePipeline
 from app.orchestrator.slots import IntentOutcome
 from app.storage.db import Database
 from app.storage.repo_ledger import LedgerRepo
 
+_INDEX_RE = re.compile(r"^[0-9]{1,3}$")
 
-# 契约规则 → §3.5 错误码（契约未给码的保持规则 ID，不虚构 GW-00x）
-RULE_TO_CODE = {
-    "SESSION_CHAT_TYPE_REJECTED": "GW-001",
-}
+
+def session_key(chat_type: str, chat_id: str, user_id: str) -> str:
+    """会话键：群聊用 ``chat_id``，单聊用 ``user_id``（企微单聊没有 chatid）。"""
+    return user_id if chat_type == "single" else chat_id
+
+
+def event_session_key(event: Mapping[str, Any]) -> str:
+    return session_key(
+        str(event.get("chat_type") or "group"),
+        str(event.get("chat_id") or ""),
+        str(event.get("user_id") or ""),
+    )
+
+
+def parse_index(text: str) -> int | None:
+    """把「1」「2」「03」识别为序号；其它内容返回 ``None``（当作"要看候选"）。"""
+    value = str(text or "").strip()
+    if not _INDEX_RE.match(value):
+        return None
+    return int(value)
 
 
 @dataclass(frozen=True)
@@ -46,6 +72,9 @@ class IngestResult:
 def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
     """把企微帧（字段名沿用企微）映射成 ``SessionEvent v1``。"""
     received_at = str(frame.get("received_at") or now)
+    chat_type = str(frame.get("chattype", "group"))
+    chat_id = str(frame.get("chatid", ""))
+    user_id = str(frame.get("userid", ""))
     event = {
         "schema_version": "session_event/1",
         "event_id": str(frame["msgid"]),
@@ -54,9 +83,9 @@ def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
         "msg_type": str(frame.get("msgtype", "text")),
         "corpid": str(frame.get("corpid", "")),
         "agent_id": str(frame.get("agent_id", "")),
-        "chat_id": str(frame.get("chatid", "")),
-        "chat_type": str(frame.get("chattype", "group")),
-        "user_id": str(frame.get("userid", "")),
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "user_id": user_id,
         "text": str(frame.get("text", "")).strip(),
         "attachments": [],
         "received_at": received_at,
@@ -65,7 +94,10 @@ def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
             "token": str(frame.get("reply_token", "demo-token")),
             "expire_at": iso(plus(parse_iso(received_at), seconds=60)),
         },
-        "idempotency_key": f"{frame.get('corpid', '')}:{frame.get('chatid', '')}:{frame['msgid']}",
+        # 单聊没有 chatid：会话键取 user_id，否则所有人的单聊会撞到同一个空键。
+        "idempotency_key": ":".join(
+            (str(frame.get("corpid", "")), session_key(chat_type, chat_id, user_id), str(frame["msgid"]))
+        ),
         "degraded": False,
         # 长连接入口传入的是「已映射的扁平帧」，原始 SDK 帧的哈希由适配层算好放进 raw_hash；
         # 没有传入时保持骨架行为，对当前字典求哈希。
@@ -127,6 +159,12 @@ class SessionGateway:
         with self.db.transaction() as tx:
             if self.ledger.by_event(tx, event["event_id"]) is not None:
                 return IngestResult(accepted=False, duplicate=True)
+
+        # 单聊：本人名下还有「主体待定」任务时，先处理序号选择，不再走模型。
+        if event["chat_type"] == "single":
+            handled = self._handle_single_pending(event, now)
+            if handled is not None:
+                return handled
 
         outcome = self.intent.resolve(event)
         lane = outcome.lane
@@ -209,12 +247,22 @@ class SessionGateway:
                         f"已收到开票请求，{resolution.message}。"
                         f"任务号末 6 位 {task['task_id'][-6:]}，已进入后续处理。"
                     )
+                elif event["chat_type"] == "single":
+                    # 单聊本身就是 1v1：直接列候选，不让用户再发一条消息来取名单。
+                    choices = self.pipeline.private_choices(
+                        task["task_id"], user_id=str(event["user_id"])
+                    )
+                    reply_text = (
+                        f"已收到开票请求，主体待定。任务号末 6 位 {task['task_id'][-6:]}。\n"
+                        f"{choices['prompt']}"
+                    )
                 else:
                     reply_text = (
                         "已收到开票请求，主体待定。"
                         f"任务号末 6 位 {task['task_id'][-6:]}，"
                         "该会话可开主体不止一家：选项只发给发起人（1v1），"
-                        "请发起人回复序号确认（5 分钟内有效），不在群内展示名单。"
+                        f"请发起人私聊机器人回复序号确认（{ORG_PENDING_MINUTES} 分钟内有效），"
+                        "不在群内展示名单。"
                     )
         except AppError as exc:
             reply = Reply(text=f"处理失败：{exc.code}（{exc.message}）")
@@ -238,6 +286,166 @@ class SessionGateway:
         self._mark_replied(event["event_id"], "sent")
         self.sink.send(reply)
         return IngestResult(accepted=True, lane="transaction", task_id=task["task_id"], reply=reply)
+
+    # --- 单聊：主体待定任务的序号选择 ---------------------------------------
+
+    def _handle_single_pending(
+        self, event: Mapping[str, Any], now: str
+    ) -> IngestResult | None:
+        """单聊里发起人本人还有 pending 候选时的两条分支。
+
+        - 内容是纯数字 → 按序号出票并兑换；
+        - 其它任意内容（哪怕只是「选主体」）→ 列候选名单。
+
+        没有 pending 返回 ``None``，调用方继续走普通解析（闲聊 / 开票指令）。
+        """
+        pending = self.pipeline.pending_selection(user_id=str(event["user_id"]))
+        if pending is None:
+            return None
+        index = parse_index(str(event.get("text") or ""))
+        if index is None:
+            return self._finish_single_choices(event, pending, now)
+        return self._finish_single_choose(event, pending, index, now)
+
+    def _finish_single_choices(
+        self, event: Mapping[str, Any], pending: Mapping[str, Any], now: str
+    ) -> IngestResult:
+        task_id = str(pending["task_id"])
+        inserted = self._record(
+            event,
+            lane="transaction",
+            decision="accepted",
+            decision_code=None,
+            text=event["text"],
+            task_id=task_id,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="transaction")
+
+        text = (
+            f"你有一笔待选主体的开票任务（任务号末 6 位 {task_id[-6:]}）。\n"
+            f"{pending['prompt']}"
+        )
+        extra = int(pending.get("pending_count") or 1) - 1
+        if extra > 0:
+            text += f"\n（你还有 {extra} 个待选任务，本次只列最近一条。）"
+        reply = Reply(text=text, task_id=task_id)
+        self._audit_selection(
+            event,
+            task_id=task_id,
+            action="org.choices",
+            now=now,
+            detail={"count": len(pending.get("candidates") or [])},
+        )
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=True, lane="transaction", task_id=task_id, reply=reply)
+
+    def _finish_single_choose(
+        self,
+        event: Mapping[str, Any],
+        pending: Mapping[str, Any],
+        index: int,
+        now: str,
+    ) -> IngestResult:
+        task_id = str(pending["task_id"])
+        user_id = str(event["user_id"])
+        try:
+            task = self.pipeline.choose_org(task_id, index=index, user_id=user_id)
+        except AppError as exc:
+            inserted = self._record(
+                event,
+                lane="transaction",
+                decision="rejected",
+                decision_code=exc.code,
+                text=None,
+                task_id=None,
+                now=now,
+            )
+            if not inserted:
+                return IngestResult(accepted=False, duplicate=True, lane="transaction")
+            reply = Reply(text=f"选择失败：{exc.message}", task_id=task_id)
+            self._audit_selection(
+                event,
+                task_id=task_id,
+                action="org.choose",
+                outcome="denied",
+                error_code=exc.code,
+                now=now,
+                detail={"index": index},
+            )
+            self._mark_replied(event["event_id"], "sent")
+            self.sink.send(reply)
+            return IngestResult(
+                accepted=False, lane="transaction", reply=reply, error_code=exc.code
+            )
+
+        inserted = self._record(
+            event,
+            lane="transaction",
+            decision="accepted",
+            decision_code=None,
+            text=event["text"],
+            task_id=task_id,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="transaction")
+        lines = [
+            f"已按序号 {index} 选择开票主体：{task['seller_name']}。",
+            f"任务号末 6 位 {task_id[-6:]}，已出票并兑换。",
+        ]
+        # 群里发起、单聊选主体：后续流程回群里继续，单聊不再重复推进。
+        if str(pending.get("origin_chat_type") or "") == "group":
+            lines.append("请回群里继续后续流程。")
+        else:
+            lines.append("请继续后续流程。")
+        reply = Reply(text="\n".join(lines), task_id=task_id)
+        self._audit_selection(
+            event,
+            task_id=task_id,
+            action="org.choose",
+            now=now,
+            detail={"index": index, "org_id": task["org_id"]},
+        )
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=True, lane="transaction", task_id=task_id, reply=reply)
+
+    def _audit_selection(
+        self,
+        event: Mapping[str, Any],
+        *,
+        task_id: str,
+        action: str,
+        now: str,
+        outcome: str = "ok",
+        error_code: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"session_key": event_session_key(event)}
+        if detail:
+            payload.update(detail)
+        with self.db.transaction() as tx:
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=event.get("user_id") or "system",
+                action=action,
+                outcome=outcome,
+                trace_id=event.get("trace_id"),
+                task_id=task_id,
+                event_id=event["event_id"],
+                corpid=event.get("corpid"),
+                chat_id=event.get("chat_id"),
+                user_id=event.get("user_id"),
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                error_code=error_code,
+                detail=payload,
+            )
 
     def _finish_org_rejected(
         self, event: Mapping[str, Any], resolution: Any, now: str
@@ -327,7 +535,7 @@ class SessionGateway:
             validate(event)
         except ContractValidationError as exc:
             first = exc.issues[0]
-            code = exc.error_codes[0] if exc.error_codes else RULE_TO_CODE.get(first.rule, first.rule)
+            code = exc.error_codes[0] if exc.error_codes else first.rule
             return AppError(code, first.message, doc_ref=first.doc_ref)
         missing = [
             name

@@ -262,6 +262,42 @@ class InvoicePipeline:
         )
         return self.redeem_ticket(ticket["ticket_id"], redeemed_by=str(event["user_id"]))
 
+    def pending_selection(self, *, user_id: str) -> dict[str, Any] | None:
+        """单聊取候选：本人名下最近一条未过期的「主体待定」任务。
+
+        群聊任务同样能取到——「群里被回主体待定 → 私聊发任意内容列候选」走的就是这里。
+        只按 ``initiator_user_id`` 过滤：不会串到别人的单聊，也不会串到别的群。
+
+        没有 pending（或已全部过期）返回 ``None``，调用方按普通对话处理。
+        """
+        with self.db.transaction() as tx:
+            rows = self.tasks.pending_org_tasks(
+                tx, tenant_id=self.settings.tenant_id, user_id=user_id
+            )
+        now = self.clock.now()
+        valid: list[dict[str, Any]] = []
+        for row in rows:
+            pending = row.get("org_pending") or {}
+            if not pending.get("candidates"):
+                continue
+            expire_at = pending.get("expire_at")
+            if expire_at and parse_iso(str(expire_at)) <= now:
+                continue
+            valid.append(row)
+        if not valid:
+            return None
+
+        latest = valid[0]
+        payload = self.private_choices(str(latest["task_id"]), user_id=user_id)
+        payload.update(
+            {
+                "origin_chat_type": latest["chat_type"],
+                "origin_chat_id": latest["chat_id"],
+                "pending_count": len(valid),
+            }
+        )
+        return payload
+
     def private_choices(self, task_id: str, *, user_id: str) -> dict[str, Any]:
         """发起人 1v1 取序号列表；非发起人、无待选名单、已过期都明确拒绝。"""
         now = self.clock.now()
@@ -294,7 +330,16 @@ class InvoicePipeline:
                     doc_ref="S7",
                 )
 
-        lines = ["请回复序号选择开票主体（5 分钟内有效）："]
+        minutes = 0
+        if expire_at:
+            remaining = (parse_iso(str(expire_at)) - now).total_seconds()
+            minutes = max(1, int((remaining + 59) // 60))
+        header = (
+            f"请回复序号选择开票主体（约 {minutes} 分钟内有效）："
+            if minutes
+            else "请回复序号选择开票主体："
+        )
+        lines = [header]
         for index, item in enumerate(candidates, start=1):
             lines.append(f"{index}. {item['seller_name']}")
         return {
@@ -535,7 +580,9 @@ class InvoicePipeline:
             invoice_type=task["invoice_type"],
             items=task["items"],
         )
-        lock_owner = f"chat={envelope['chat_id']} user={envelope['initiator_user_id']}"
+        # 单聊没有 chatid：显示层用 single:<user_id> 当会话标识（lock_owner 仅展示，不参与判定）。
+        session = envelope["chat_id"] or f"single:{envelope['initiator_user_id']}"
+        lock_owner = f"chat={session} user={envelope['initiator_user_id']}"
         expires_at = iso(plus(self.clock.now(), minutes=5))
 
         def bind(tx: sqlite3.Connection) -> None:

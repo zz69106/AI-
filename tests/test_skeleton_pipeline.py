@@ -97,14 +97,15 @@ def test_duplicate_event_produces_single_task_and_single_reply(tmp_path):
         app.close()
 
 
-def test_non_text_and_non_group_are_rejected_with_ledger(tmp_path):
+def test_non_text_rejected_and_single_chat_enters_parsing(tmp_path):
     app = make_app(tmp_path)
     try:
         image = app.gateway.ingest(frame("", msgid="msg-image", msgtype="image"))
+        # 单聊不再按 GW-001 拒收：进入解析后因为没有单聊主体绑定，才被 CHAT_BIND_NONE 拦下。
         single = app.gateway.ingest(frame(ORDER_TEXT, msgid="msg-single", chattype="single"))
 
-        assert image.accepted is False and image.error_code
-        assert single.accepted is False and single.error_code == "GW-001"
+        assert image.accepted is False and image.error_code == "SESSION_MSG_TYPE_REJECTED"
+        assert single.accepted is False and single.error_code == "CHAT_BIND_NONE"
         with app.db.transaction() as tx:
             rows = {
                 row["event_id"]: row
@@ -113,7 +114,8 @@ def test_non_text_and_non_group_are_rejected_with_ledger(tmp_path):
             tasks = tx.execute("SELECT COUNT(*) AS c FROM invoice_task").fetchone()["c"]
         assert rows["msg-image"]["decision"] == "rejected"
         assert rows["msg-image"]["lane"] is None
-        assert rows["msg-single"]["decision_code"] == "GW-001"
+        assert rows["msg-single"]["lane"] == "transaction"
+        assert rows["msg-single"]["decision_code"] == "CHAT_BIND_NONE"
         assert tasks == 0
     finally:
         app.close()

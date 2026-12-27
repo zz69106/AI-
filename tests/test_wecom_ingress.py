@@ -85,7 +85,7 @@ def test_duplicate_msgid_is_processed_only_once(tmp_path):
         app.close()
 
 
-def test_single_chat_empty_chatid_is_recorded_not_crash(tmp_path):
+def test_single_chat_empty_chatid_is_parsed_not_rejected(tmp_path):
     sink = AibotReplySink()
     app = make_app(tmp_path, sink=sink)
     client = FakeAibotClient()
@@ -93,17 +93,21 @@ def test_single_chat_empty_chatid_is_recorded_not_crash(tmp_path):
     try:
         result = asyncio.run(ingress.process_frame(load_frame("single_text.json")))
 
+        # S8：单聊不再一律 GW-001；空 chatid 是正常协议形态，消息进入解析。
+        # 该用户没有单聊主体绑定，所以被 CHAT_BIND_NONE 明确拦下（不是身份缺项）。
         assert result.accepted is False
-        assert result.error_code == "GW-001"  # 一期只接群聊：按策略拒收，不是 chatid 缺失错误
+        assert result.error_code == "CHAT_BIND_NONE"
         assert _counts(app) == (0, 1)
         with app.db.transaction() as tx:
             ledger = app.ledger.by_event(tx, "FIXTURE_MSG_SINGLE_0001=")
         assert ledger["chat_id"] == ""
         assert ledger["chat_type"] == "single"
+        assert ledger["lane"] == "transaction"
         assert ledger["decision"] == "rejected"
-        assert ledger["decision_code"] == "GW-001"
+        assert ledger["decision_code"] == "CHAT_BIND_NONE"
+        assert ledger["idempotency_key"].startswith("ww-test-corp:FIXTURE_USER_LISI:")
         assert len(client.replies) == 1
-        assert "group" in client.replies[0]["content"]
+        assert "无绑定" in client.replies[0]["content"]
     finally:
         app.close()
 

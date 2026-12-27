@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.invoice-system.local/v1/session_event.schema.json",
   "title": "SessionEvent v1",
-  "description": "会话事件契约（路线图 v3.0 §3.1，M1 → M2）。一期只接受 msg_type=text、chat_type=group；attachments 恒为空数组；契约内不承载任何明文凭据或验证码。",
+  "description": "会话事件契约（路线图 v3.0 §3.1，M1 → M2）。只接受 msg_type=text；chat_type 支持 group 与 single（S8 起单聊放开，单聊 chat_id 恒为空字符串）；attachments 恒为空数组；契约内不承载任何明文凭据或验证码。",
   "type": "object",
   "required": [
     "schema_version",
@@ -49,11 +49,11 @@
     },
     "chat_id": {
       "type": "string",
-      "description": "会话 ID（群 ID）"
+      "description": "会话 ID（群 ID）。企微协议 chatid 仅群聊返回，单聊恒为空字符串，不是异常"
     },
     "chat_type": {
       "enum": ["group", "single"],
-      "description": "一期只接受 group（校验规则 SESSION_CHAT_TYPE_REJECTED）"
+      "description": "group=群聊，single=单聊。单聊会话键取 user_id（没有 chatid），群聊取 chat_id"
     },
     "chat_name": {
       "type": "string",

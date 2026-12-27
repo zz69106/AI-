@@ -71,7 +71,8 @@ def frame(text: str, *, msgid: str = "msg-1", chattype: str = "group", msgtype: 
         "msgid": msgid,
         "corpid": "ww-test-corp",
         "agent_id": "1000002",
-        "chatid": "chat-1",
+        # 官方协议：chatid 仅群聊返回；单聊恒为空字符串。
+        "chatid": "" if chattype == "single" else "chat-1",
         "chatname": "测试群",
         "chattype": chattype,
         "userid": "zhangsan",

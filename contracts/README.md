@@ -76,9 +76,12 @@ validate(ticket, sibling_tickets=[other]) # 追加出票唯一性校验
 | rule | 含义 |
 |---|---|
 | `SESSION_MSG_TYPE_REJECTED` | 一期只接受 `text`，`image` / `file` / `event` / `unsupported` 一律拒收 |
-| `SESSION_CHAT_TYPE_REJECTED` | 一期只接受 `group` |
 | `SESSION_ATTACHMENTS_NOT_EMPTY` | `attachments` 恒为空数组（schema 侧 `maxItems: 0`） |
 | `FORBIDDEN_SECRET_FIELD` | 契约内出现 `cookie` / `code` / `sms_code` / `verify_code` / `password` / `secret` / `api_key` 等字段名 |
+
+`chat_type` 只允许 `group` / `single`（schema `enum` 强制）。S8 起单聊放开：单聊
+`chat_id` 恒为空字符串，会话键取 `user_id`；群聊缺少 `chat_id` 仍由网关以
+`SESSION_GROUP_CHAT_ID_MISSING` 拒收。
 
 ### 4.2 InvoiceTask（§3.2 / §3.2.1）
 

@@ -6,7 +6,7 @@
 - 交集 0 家 → 无绑定 / 无权限 / 交集空分别拒绝，且不建任务、不全局兜底；
 - scope=all → 取全部 active 主体，但仍要与用户授权求交集；
 - 绑定停用 / 重新启用、跨群不串台、单聊多行 + 默认主体；
-- 单聊入口仍保持一期契约拒收（GW-001）。
+- 单聊绑定读写 + 默认主体（S8 起单聊入口已放开，按 user_id 解析）。
 """
 
 from __future__ import annotations
@@ -455,9 +455,12 @@ def test_single_chat_binding_read_write_and_default(tmp_path):
         assert resolution.is_auto
         assert resolution.candidates[0].org_id == "org-BCDE1R"
 
-        # 单聊入口本身仍按一期契约拒收，绑定能力不改变入口
+        # S8 起单聊入口放开：单聊按 user_id 绑定解析，默认主体自动定，建单并兑换
         result = app.gateway.ingest(frame(ORDER_TEXT, msgid="bind-single", chattype="single"))
-        assert result.accepted is False and result.error_code == "GW-001"
+        assert result.accepted is True and result.task_id
+        task = app.pipeline.task(result.task_id)
+        assert task["state"] == "PARSED"
+        assert task["org_id"] == "org-BCDE1R"
     finally:
         app.close()
 

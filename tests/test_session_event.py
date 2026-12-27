@@ -26,10 +26,17 @@ def test_image_message_rejected_in_phase_one():
     assert "SESSION_MSG_TYPE_REJECTED" in F.rules(exc.value)
 
 
-def test_single_chat_rejected_in_phase_one():
+def test_single_chat_is_accepted_since_s8():
+    # S8 起单聊放开：单聊没有 chatid 是企微协议正常形态，不再按"一期只接群聊"拒收。
+    payload = F.session_event(chat_type="single", chat_id="")
+    validate(payload)
+
+
+def test_unknown_chat_type_still_rejected():
+    payload = F.session_event(chat_type="personal")
     with pytest.raises(ContractValidationError) as exc:
-        validate(F.session_event(chat_type="single"))
-    assert "SESSION_CHAT_TYPE_REJECTED" in F.rules(exc.value)
+        validate(payload)
+    assert "SCHEMA_ENUM" in F.rules(exc.value)
 
 
 def test_attachments_must_stay_empty():
