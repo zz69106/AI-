@@ -24,6 +24,19 @@
       "placeholder_map_ref": "redact.placeholder_map"
     }
   },
+  "lemon": {
+    "mode": "stub",
+    "launcher_path": "",
+    "runtime_dir": "",
+    "workspace_dir": "../var/lemon-workspace",
+    "cache_dir": "../var/lemon-cache",
+    "api_key_ref": "lemon.api_key",
+    "target_version": "0.1.10",
+    "throttle_seconds": 3,
+    "cache_ttl_seconds": 300,
+    "timeout_seconds": 120,
+    "allow_confirm": false
+  },
   "invoice": {
     "default_type": "数电普票",
     "tax_rate_policy": {

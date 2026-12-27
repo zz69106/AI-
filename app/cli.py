@@ -15,6 +15,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from app.adapters.lemon_cli import error_policy_table
 from app.clock import iso
 from app.config.loader import load_config
 from app.config.secrets import EnvSecretProvider
@@ -83,6 +84,13 @@ def cmd_check_config(args: argparse.Namespace) -> int:
             "model_endpoint": loaded.settings.model_endpoint,
             "model_name": loaded.settings.model_name,
             "model_api_key_ref": loaded.settings.model_api_key_ref,
+            "lemon_mode": loaded.settings.lemon_mode,
+            "lemon_launcher_path": loaded.settings.lemon_launcher_path,
+            "lemon_runtime_dir": loaded.settings.lemon_runtime_dir,
+            "lemon_workspace_dir": loaded.settings.lemon_workspace_dir,
+            "lemon_cache_dir": loaded.settings.lemon_cache_dir,
+            "lemon_api_key_ref": loaded.settings.lemon_api_key_ref,
+            "lemon_allow_confirm": loaded.settings.lemon_allow_confirm,
         }
     )
     return 0
@@ -119,6 +127,54 @@ def cmd_health(args: argparse.Namespace) -> int:
     try:
         _print_json(describe(app))
         return 0
+    finally:
+        app.close()
+
+
+def cmd_lemon_health(args: argparse.Namespace) -> int:
+    """只读工具的装配自检：不调用柠檬云，只看配置、路径与开关是否就绪。"""
+    app = _open_app(args)
+    try:
+        health = dict(app.invoice_tools.health())
+        payload = {
+            "lemon_mode": app.settings.lemon_mode,
+            "confirm_enabled": app.settings.lemon_allow_confirm,
+            "tools_health": health,
+        }
+        if app.settings.lemon_mode == "real":
+            payload["error_policy"] = error_policy_table()
+        _print_json(payload)
+        return 0 if health.get("ok") else 1
+    finally:
+        app.close()
+
+
+def cmd_lemon_tool(args: argparse.Namespace) -> int:
+    """本机联调入口：手动跑一次只读工具（search_customer / get_customer / quote_invoice）。
+
+    这条路不经过模型，用来单独验证"配置切到 real 后，柠檬云 CLI 是否真的能查回客户"。
+    """
+    try:
+        arguments = json.loads(args.args) if args.args else {}
+    except json.JSONDecodeError as exc:
+        print(f"失败：--args 不是合法 JSON：{exc}", file=sys.stderr)
+        return 2
+    if not isinstance(arguments, dict):
+        print("失败：--args 必须是 JSON 对象", file=sys.stderr)
+        return 2
+
+    app = _open_app(args)
+    try:
+        result = app.invoice_tools.call(args.name, arguments)
+        _print_json(
+            {
+                "tool": args.name,
+                "lemon_mode": app.settings.lemon_mode,
+                "ok": result.ok,
+                "payload": dict(result.payload),
+            }
+        )
+        return 0 if result.ok else 1
     finally:
         app.close()
 
@@ -227,6 +283,10 @@ def cmd_demo(args: argparse.Namespace) -> int:
             }
         )
         print("\n说明：本命令只走到 AWAIT_CONFIRM，不自动确认、不伪造 SUCCEEDED（§2.9.5 防编造）。")
+        print(
+            f"真提交：已禁用（lemon.mode={app.settings.lemon_mode}，"
+            f"lemon.allow_confirm={app.settings.lemon_allow_confirm}）——本命令不会提交真发票。"
+        )
         return 0
     finally:
         app.close()
@@ -417,6 +477,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-file")
     p.add_argument("--task-id", action="append", default=None)
     p.set_defaults(func=cmd_reconcile_after_restore)
+
+    p = sub.add_parser("lemon-health", help="只读工具装配自检（不调用柠檬云）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--allow-env-secrets", action="store_true")
+    p.set_defaults(func=cmd_lemon_health)
+
+    p = sub.add_parser("lemon-tool", help="手动跑一次只读工具（search_customer / get_customer / quote_invoice）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument(
+        "--name",
+        required=True,
+        choices=("search_customer", "get_customer", "quote_invoice"),
+    )
+    p.add_argument("--args", default="{}", help='JSON 参数，例如 \'{"query":"示例公司"}\'')
+    p.add_argument(
+        "--allow-env-secrets",
+        action="store_true",
+        help="开发态允许用环境变量解析 *_ref（柠檬云 API Key 也从这里来）",
+    )
+    p.set_defaults(func=cmd_lemon_tool)
 
     p = sub.add_parser("serve-wecom", help="启动企微智能机器人长连接（S1 真入口）")
     p.add_argument("--config", required=True)

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass
@@ -21,6 +22,59 @@ from typing import Any, Mapping, Sequence
 from app.orchestrator.money import AmountError, split_amount, yuan_to_cent
 
 STUB_PREFIX = "STUB-"
+
+#: 三个只读工具对模型暴露的声明。stub 与 S4 真实现（``invoice_tools_lemon``）共用同一份，
+#: 避免"换实现顺带改了工具契约"。
+TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "search_customer",
+            "description": "按购方名称或税号查询客户（只读）。返回的客户名称与税号是唯一可用的事实来源。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "购方名称或税号"},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_customer",
+            "description": "按客户 ID 查询客户名称与税号（只读）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "string", "description": "search_customer 返回的 customer_id"},
+                },
+                "required": ["customer_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "quote_invoice",
+            "description": "按客户与含税金额试算（只读）。金额与税额由代码计算，模型不要自行计算。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "string"},
+                    "amount_yuan": {"type": "string", "description": "含税总金额，单位元"},
+                    "invoice_type": {"type": "string", "enum": ["数电普票", "数电专票"]},
+                    "item_name": {"type": "string", "description": "商品或服务名称，默认服务费"},
+                },
+                "required": ["customer_id", "amount_yuan", "invoice_type"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
 
 _CUSTOMERS: tuple[dict[str, str], ...] = (
     {
@@ -88,56 +142,10 @@ class StubInvoiceTools:
         self.tax_rate = tax_rate
 
     def specs(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_customer",
-                    "description": "按购方名称或税号查询客户（只读）。返回的客户名称与税号是唯一可用的事实来源。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "购方名称或税号"},
-                        },
-                        "required": ["query"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_customer",
-                    "description": "按客户 ID 查询客户名称与税号（只读）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "customer_id": {"type": "string", "description": "search_customer 返回的 customer_id"},
-                        },
-                        "required": ["customer_id"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "quote_invoice",
-                    "description": "按客户与含税金额试算（只读）。金额与税额由代码计算，模型不要自行计算。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "customer_id": {"type": "string"},
-                            "amount_yuan": {"type": "string", "description": "含税总金额，单位元"},
-                            "invoice_type": {"type": "string", "enum": ["数电普票", "数电专票"]},
-                            "item_name": {"type": "string", "description": "商品或服务名称，默认服务费"},
-                        },
-                        "required": ["customer_id", "amount_yuan", "invoice_type"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-        ]
+        return [copy.deepcopy(spec) for spec in TOOL_SPECS]
+
+    def health(self) -> Mapping[str, Any]:
+        return {"ok": True, "mode": "stub", "provider": "stub", "issues": []}
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> ToolResult:
         if name == "search_customer":

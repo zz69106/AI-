@@ -48,6 +48,25 @@ def _path(document: Mapping[str, Any], key: str, base_dir: Path) -> Path:
     return candidate if candidate.is_absolute() else (base_dir / candidate).resolve()
 
 
+def _optional_path(document: Mapping[str, Any], key: str, base_dir: Path) -> str:
+    """可缺省的路径：空串表示"未配置"（stub 模式下合法），相对路径按配置目录解析。"""
+    raw = str(_optional(document, key, "") or "").strip()
+    if not raw:
+        return ""
+    candidate = Path(raw)
+    return str(candidate if candidate.is_absolute() else (base_dir / candidate).resolve())
+
+
+LEMON_MODES = ("stub", "real")
+LEMON_REQUIRED_WHEN_REAL = (
+    "launcher_path",
+    "runtime_dir",
+    "workspace_dir",
+    "cache_dir",
+    "api_key_ref",
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     """运行时只读视图（与契约字段一一对应，不做业务推导）。"""
@@ -65,6 +84,17 @@ class Settings:
     model_max_rounds: int
     redact_tax_no: bool
     redact_buyer_name: bool
+    lemon_mode: str
+    lemon_launcher_path: str
+    lemon_runtime_dir: str
+    lemon_workspace_dir: str
+    lemon_cache_dir: str
+    lemon_api_key_ref: str
+    lemon_target_version: str
+    lemon_throttle_seconds: float
+    lemon_cache_ttl_seconds: int
+    lemon_timeout_seconds: int
+    lemon_allow_confirm: bool
     invoice_default_type: str
     tax_rate_policy: Mapping[str, str]
     runtime_db_path: Path
@@ -113,6 +143,39 @@ class Settings:
         layout = str(_optional(document, "storage.local_archive.layout", "by_year"))
         if layout != "by_year":
             raise AppError("CFG-5002", f"存档布局只支持 by_year，当前 {layout!r}", doc_ref="§3.4")
+
+        lemon_mode = str(_optional(document, "lemon.mode", "stub")).strip() or "stub"
+        if lemon_mode not in LEMON_MODES:
+            raise AppError(
+                "CFG-5002",
+                f"lemon.mode 只支持 {' / '.join(LEMON_MODES)}，当前 {lemon_mode!r}",
+                doc_ref="§3.4",
+            )
+        lemon_values = {
+            "launcher_path": _optional_path(document, "lemon.launcher_path", base_dir),
+            "runtime_dir": _optional_path(document, "lemon.runtime_dir", base_dir),
+            "workspace_dir": _optional_path(document, "lemon.workspace_dir", base_dir),
+            "cache_dir": _optional_path(document, "lemon.cache_dir", base_dir),
+            "api_key_ref": str(_optional(document, "lemon.api_key_ref", "") or "").strip(),
+        }
+        if lemon_mode == "real":
+            missing = [name for name in LEMON_REQUIRED_WHEN_REAL if not lemon_values[name]]
+            if missing:
+                raise AppError(
+                    "CFG-5002",
+                    "lemon.mode=real 但缺少必需配置："
+                    + "、".join(f"lemon.{name}" for name in missing),
+                    doc_ref="§3.4",
+                )
+        lemon_throttle = float(_optional(document, "lemon.throttle_seconds", 3.0))
+        lemon_ttl = int(_optional(document, "lemon.cache_ttl_seconds", 300))
+        lemon_timeout = int(_optional(document, "lemon.timeout_seconds", 120))
+        if lemon_throttle < 0 or lemon_ttl < 0 or lemon_timeout <= 0:
+            raise AppError(
+                "CFG-5002",
+                "lemon 段阈值非法：throttle_seconds/cache_ttl_seconds 不得为负，timeout_seconds 必须为正",
+                doc_ref="§3.4",
+            )
         return cls(
             tenant_id=str(_require(document, "tenant_id")),
             corpid=str(_require(document, "wecom.corpid")),
@@ -127,6 +190,17 @@ class Settings:
             model_max_rounds=int(_optional(document, "model.max_rounds", 6)),
             redact_tax_no=bool(_optional(document, "model.redact_policy.tax_no", True)),
             redact_buyer_name=bool(_optional(document, "model.redact_policy.buyer_name", True)),
+            lemon_mode=lemon_mode,
+            lemon_launcher_path=lemon_values["launcher_path"],
+            lemon_runtime_dir=lemon_values["runtime_dir"],
+            lemon_workspace_dir=lemon_values["workspace_dir"],
+            lemon_cache_dir=lemon_values["cache_dir"],
+            lemon_api_key_ref=lemon_values["api_key_ref"],
+            lemon_target_version=str(_optional(document, "lemon.target_version", "0.1.10")),
+            lemon_throttle_seconds=lemon_throttle,
+            lemon_cache_ttl_seconds=lemon_ttl,
+            lemon_timeout_seconds=lemon_timeout,
+            lemon_allow_confirm=bool(_optional(document, "lemon.allow_confirm", False)),
             invoice_default_type=str(_optional(document, "invoice.default_type", "数电普票")),
             tax_rate_policy=MappingProxyType(
                 {

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.adapters.invoice_tools_stub import StubInvoiceTools
+from app.adapters.invoice_tools_lemon import build_invoice_tools
 from app.adapters.lemon_stub import LemonStub
 from app.adapters.model_client import DeepSeekClient, ModelClient
 from app.archive.service import ArchiveService
@@ -117,7 +117,7 @@ def boot(
         clock=active_clock,
         provider=provider,
     )
-    tools = invoice_tools or StubInvoiceTools(tax_rate=settings.tax_rate_for("服务费"))
+    tools = invoice_tools or build_invoice_tools(settings, provider)
     model = model_client or DeepSeekClient(
         endpoint=settings.model_endpoint,
         model_name=settings.model_name,

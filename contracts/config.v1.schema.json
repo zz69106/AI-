@@ -96,6 +96,56 @@
         }
       }
     },
+    "lemon": {
+      "type": "object",
+      "description": "柠檬云官方开票 CLI 接入（S4）。mode=stub 时完全不启动外部进程；mode=real 时三个只读工具（查客户/查税号/试算）走 CLI。可选段：缺省按 stub 处理，不改变既有配置的有效性。",
+      "properties": {
+        "mode": {
+          "enum": ["stub", "real"],
+          "description": "适配层实现选择，默认 stub"
+        },
+        "launcher_path": {
+          "type": "string",
+          "description": "skill-launcher 可执行文件路径；相对路径按配置文件所在目录解析"
+        },
+        "runtime_dir": {
+          "type": "string",
+          "description": "runtime 解压目录（含 bin/invoice-assistant_*.exe）"
+        },
+        "workspace_dir": {
+          "type": "string",
+          "description": "官方 CLI 工作目录（任务 JSON / 预览产物落地处）"
+        },
+        "cache_dir": {
+          "type": "string",
+          "description": "官方 CLI cache 目录"
+        },
+        "api_key_ref": {
+          "type": "string",
+          "description": "柠檬云 API Key 的引用名，不存明文"
+        },
+        "target_version": {
+          "type": "string",
+          "description": "官方 CLI 目标版本，默认 0.1.10"
+        },
+        "throttle_seconds": {
+          "type": "number",
+          "description": "两次 CLI 调用最小间隔（默认 3 秒，规避 42902 限流）"
+        },
+        "cache_ttl_seconds": {
+          "type": "integer",
+          "description": "查询结果缓存时长（默认 300 秒）"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "description": "单次 CLI 调用超时（秒）；超时一律按失败处理，绝不当成功"
+        },
+        "allow_confirm": {
+          "type": "boolean",
+          "description": "真提交开票开关，默认 false；S4 只留接口，不接真实现"
+        }
+      }
+    },
     "invoice": {
       "type": "object",
       "properties": {
