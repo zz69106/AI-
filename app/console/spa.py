@@ -122,7 +122,7 @@ PAGE_HTML = """<!doctype html>
     <h2>输入启动时打印的一次性口令</h2>
     <p class="muted small">口令打印在看板进程的控制台（stdout），只在本进程本次启动内有效；日志不记录口令。</p>
     <form id="loginForm" class="row">
-      <input id="token" type="password" autocomplete="one-time-code" placeholder="一次性口令" autofocus>
+      <input id="token" type="password" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="一次性口令" autofocus>
       <button type="submit">登录</button>
     </form>
     <p id="loginMsg" class="small" style="color: var(--bad)"></p>
@@ -198,6 +198,7 @@ PAGE_HTML = """<!doctype html>
   var meta = null;
   var tab = "board";
   var loginState = { authenticated: false };
+  var loginBusy = false;
   var pendingTaskId = null;
   var filters = {
     ledger: { state: "", since: "", until: "", limit: "50" },
@@ -243,15 +244,17 @@ PAGE_HTML = """<!doctype html>
       init.body = JSON.stringify(options.body);
     }
     return fetch(path, init).then(function (res) {
-      if (res.status === 401) {
-        loginState.authenticated = false;
-        showLogin();
-        return Promise.reject(new Error("未认证"));
-      }
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
           var message = (data && data.error && data.error.message) || ("HTTP " + res.status);
-          throw new Error(message);
+          var error = new Error(message);
+          error.status = res.status;
+          error.unauthorized = res.status === 401;
+          if (error.unauthorized) {
+            loginState.authenticated = false;
+            showLogin();
+          }
+          throw error;
         }
         return data;
       });
@@ -648,7 +651,7 @@ PAGE_HTML = """<!doctype html>
   }
 
   function showError(error) {
-    if (error && error.message === "未认证") return;
+    if (error && error.unauthorized) return;
     showNotice("加载失败：" + (error && error.message ? error.message : error), true);
   }
 
@@ -771,14 +774,37 @@ PAGE_HTML = """<!doctype html>
 
     $("#loginForm").addEventListener("submit", function (event) {
       event.preventDefault();
-      var token = $("#token").value;
-      if (!token) return;
+      if (loginBusy) return;
+      // 终端复制常带首尾空白/换行/零宽字符；统一清理后再提交（服务端也会再清理一次）。
+      var token = ($("#token").value || "")
+        .replace(/[\u200b-\u200f\ufeff]/g, "")
+        .trim();
+      $("#token").value = token;
+      if (!token) {
+        $("#loginMsg").textContent = "请先粘贴终端打印的一次性口令";
+        return;
+      }
+      var button = $("#loginForm button[type=submit]");
+      loginBusy = true;
+      if (button) button.disabled = true;
       $("#loginMsg").textContent = "";
       post("/api/session", { token: token }).then(function () {
         $("#token").value = "";
+        // 再验一次会话：cookie 若被浏览器丢弃，这里会明确报出来，而不是静默弹回登录页。
+        return api("/api/session");
+      }).then(function (data) {
+        if (!data.authenticated) {
+          showLogin();
+          $("#loginMsg").textContent =
+            "登录响应成功但浏览器没有保存会话 cookie（可能被隐私设置或扩展拦截），请允许本站 cookie 后重试。";
+          return;
+        }
         enterApp();
       }).catch(function (error) {
-        $("#loginMsg").textContent = error.message || "登录失败";
+        $("#loginMsg").textContent = (error && error.message) || "登录失败";
+      }).then(function () {
+        loginBusy = false;
+        if (button) button.disabled = false;
       });
     });
   }
@@ -812,7 +838,15 @@ PAGE_HTML = """<!doctype html>
       clearInterval(window.__tickTimer);
       window.__consoleTimer = setInterval(function () { loadTab(); }, 15000);
       window.__tickTimer = setInterval(tick, 1000);
-    }).catch(showError);
+    }).catch(function (error) {
+      if (error && error.unauthorized) {
+        showLogin();
+        $("#loginMsg").textContent =
+          "登录成功但会话未被浏览器接受（cookie 未保存或被拦截），请允许本站 cookie 后重试。";
+        return;
+      }
+      showError(error);
+    });
   }
 
   bindActions();

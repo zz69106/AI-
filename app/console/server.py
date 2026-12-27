@@ -310,13 +310,18 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(HTTPStatus.FORBIDDEN, "CONSOLE_ORIGIN_FORBIDDEN", "来源不被允许")
         payload = self._read_json()
         token = payload.get("token")
-        if not isinstance(token, str) or not self.console.token.redeem(token):
+        if not self.console.token.redeem(token):
             delay = self.console.throttle.record_failure(ip)
             self.console.logger.warning("console login failed ip=%s retry_after=%ss", ip, delay)
+            message = (
+                "口令已失效：一次性口令成功登录后即作废，请重启看板进程取新口令"
+                if self.console.token.used and self.console.token.matches(token)
+                else "口令不正确：请从终端复制粘贴（首尾空白与大小写已忽略）"
+            )
             return self._error(
                 HTTPStatus.UNAUTHORIZED,
                 "CONSOLE_AUTH_FAILED",
-                "口令不正确",
+                message,
                 {"Retry-After": str(delay)},
             )
         self.console.throttle.record_success(ip)

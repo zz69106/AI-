@@ -63,6 +63,54 @@ def test_token_exchange_sets_strict_httponly_cookie(tmp_path):
         app.close()
 
 
+def test_login_tolerates_pasted_whitespace_and_case(tmp_path):
+    """终端粘贴常带首尾空白/换行/全角空格，手输常大小写不一致，都不该登不进去。"""
+    variants = (
+        f"  {TOKEN}\t",
+        f"{TOKEN}\n",
+        f"\u3000{TOKEN}\u3000",
+        f"\"{TOKEN}\"",
+        f"“{TOKEN}”",
+        TOKEN.lower(),
+    )
+    for index, variant in enumerate(variants):
+        case_dir = tmp_path / f"case-{index}"
+        case_dir.mkdir()
+        app = make_app(case_dir)
+        server = start_console(app)
+        try:
+            client = Client(server)
+            status, headers = client.login(variant)
+            assert status == 200, variant
+            cookie = headers["Set-Cookie"]
+            # 回环是 http：加了 Secure 浏览器会直接丢弃 cookie，登录就会"看着成功但进不去"
+            assert "Secure" not in cookie
+            assert "Path=/" in cookie
+            assert "HttpOnly" in cookie
+            assert "SameSite=Strict" in cookie
+            status, _, payload = client.get("/api/board")
+            assert status == 200 and payload["states"], variant
+        finally:
+            server.stop()
+            app.close()
+
+
+def test_non_ascii_token_is_rejected_without_500(tmp_path):
+    """非 ASCII 输入不能把 hmac.compare_digest 打成 500（日志里只剩一条栈）。"""
+    app = make_app(tmp_path)
+    server = start_console(app)
+    try:
+        client = Client(server)
+        status, _, payload = client.json(
+            "/api/session", method="POST", body={"token": "口令测试"}
+        )
+        assert status == 401
+        assert payload["error"]["code"] == "CONSOLE_AUTH_FAILED"
+    finally:
+        server.stop()
+        app.close()
+
+
 def test_wrong_token_rejected_and_token_is_single_use(tmp_path):
     app = make_app(tmp_path)
     server = start_console(app)
@@ -75,11 +123,17 @@ def test_wrong_token_rejected_and_token_is_single_use(tmp_path):
         status, _ = client.login(TOKEN)
         assert status == 200
 
-        # 一次性口令：成功兑换后不可再次使用
+        # 一次性口令：成功兑换后不可再次使用，且给出可操作的原因
         other = Client(server)
         status, _, payload = other.json("/api/session", method="POST", body={"token": TOKEN})
         assert status == 401
         assert payload["error"]["code"] == "CONSOLE_AUTH_FAILED"
+        assert "已失效" in payload["error"]["message"]
+
+        # 口令已作废后，别的错口令仍应是「口令不正确」，不能都归咎于「已失效」
+        status, _, payload = other.json("/api/session", method="POST", body={"token": "still-wrong"})
+        assert status == 401
+        assert "口令不正确" in payload["error"]["message"]
     finally:
         server.stop()
         app.close()
