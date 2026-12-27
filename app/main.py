@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.adapters.invoice_tools_stub import StubInvoiceTools
 from app.adapters.lemon_stub import LemonStub
+from app.adapters.model_client import DeepSeekClient, ModelClient
 from app.clock import Clock, SystemClock
 from app.config.loader import LoadedConfig, load_config
 from app.config.secrets import SecretProvider, resolve_provider
@@ -22,6 +24,7 @@ from app.domain.state_machine import StateMachine
 from app.gateway.reply import ConsoleReplySink, ReplySink
 from app.gateway.session import SessionGateway
 from app.ops.health import HealthReport, startup_check
+from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import InvoicePipeline
 from app.storage.db import Database
 from app.storage.migrate import apply_migrations
@@ -44,6 +47,9 @@ class App:
     state_machine: StateMachine
     pipeline: InvoicePipeline
     gateway: SessionGateway
+    intent: IntentResolver
+    model: ModelClient
+    invoice_tools: Any
     secrets: SecretProvider | None
     clock: Clock
     report: HealthReport
@@ -63,6 +69,8 @@ def boot(
     allow_env_secrets: bool = False,
     clock: Clock | None = None,
     sink: ReplySink | None = None,
+    model_client: ModelClient | None = None,
+    invoice_tools: Any | None = None,
 ) -> App:
     active_clock = clock or SystemClock()
     provider = resolve_provider(allow_env=allow_env_secrets)
@@ -81,6 +89,15 @@ def boot(
     ledger = LedgerRepo()
     orgs = OrgRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
+    tools = invoice_tools or StubInvoiceTools(tax_rate=settings.tax_rate_for("服务费"))
+    model = model_client or DeepSeekClient(
+        endpoint=settings.model_endpoint,
+        model_name=settings.model_name,
+        api_key_ref=settings.model_api_key_ref,
+        provider=provider,
+        timeout_ms=settings.model_timeout_ms,
+    )
+    intent = IntentResolver(model=model, tools=tools, settings=settings, clock=active_clock)
     pipeline = InvoicePipeline(
         db=db,
         state_machine=state_machine,
@@ -98,6 +115,7 @@ def boot(
         ledger=ledger,
         pipeline=pipeline,
         state_machine=state_machine,
+        intent=intent,
         settings=settings,
         clock=active_clock,
         sink=sink or ConsoleReplySink(),
@@ -113,6 +131,9 @@ def boot(
         state_machine=state_machine,
         pipeline=pipeline,
         gateway=gateway,
+        intent=intent,
+        model=model,
+        invoice_tools=tools,
         secrets=provider,
         clock=active_clock,
         report=report,

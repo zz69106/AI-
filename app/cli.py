@@ -78,6 +78,10 @@ def cmd_check_config(args: argparse.Namespace) -> int:
             "runtime_db": str(loaded.settings.runtime_db_path),
             "archive": str(loaded.settings.archive_path),
             "confirmers": list(loaded.settings.authorized_confirmer_ids),
+            "model_provider": loaded.settings.model_provider,
+            "model_endpoint": loaded.settings.model_endpoint,
+            "model_name": loaded.settings.model_name,
+            "model_api_key_ref": loaded.settings.model_api_key_ref,
         }
     )
     return 0
@@ -295,11 +299,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--key-file")
         p.set_defaults(func=func)
 
-    p = sub.add_parser("demo", help="把一条假消息走完主链路骨架（到 AWAIT_CONFIRM）")
+    p = sub.add_parser("demo", help="把一条消息走完主链路（模型 → 建单 → 到 AWAIT_CONFIRM）")
     p.add_argument("--config", required=True)
     p.add_argument("--key-file")
     p.add_argument("--message", default=DEMO_MESSAGE)
     p.add_argument("--org", default=DEMO_ORGS[0][0])
+    p.add_argument(
+        "--allow-env-secrets",
+        action="store_true",
+        help="开发态允许用环境变量解析 *_ref（生产不要加）",
+    )
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("show-task", help="查看任务、迁移与审计")

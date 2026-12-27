@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -56,6 +57,16 @@ class Settings:
     agent_id: str
     wecom_secret_ref: str
     wecom_ws_endpoint: str
+    model_provider: str
+    model_endpoint: str
+    model_name: str
+    model_api_key_ref: str
+    model_timeout_ms: int
+    model_max_rounds: int
+    redact_tax_no: bool
+    redact_buyer_name: bool
+    invoice_default_type: str
+    tax_rate_policy: Mapping[str, str]
     runtime_db_path: Path
     archive_path: Path
     authorized_confirmer_ids: tuple[str, ...]
@@ -67,6 +78,16 @@ class Settings:
     backup_freeze_after_days: int
     telemetry_enabled: bool
     document: Mapping[str, Any]
+
+    def tax_rate_for(self, item_name: str) -> Decimal:
+        raw = self.tax_rate_policy.get(item_name) or self.tax_rate_policy.get("服务费") or "0.06"
+        try:
+            rate = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise AppError("CFG-5002", f"税率配置不是合法数字：{raw!r}", doc_ref="§3.4") from exc
+        if rate < 0 or rate >= 1:
+            raise AppError("CFG-5002", f"税率必须在 [0,1) 内：{raw!r}", doc_ref="§3.4")
+        return rate
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any], *, base_dir: Path) -> "Settings":
@@ -85,6 +106,23 @@ class Settings:
             agent_id=str(_require(document, "wecom.agent_id")),
             wecom_secret_ref=str(_optional(document, "wecom.secret_ref", "")),
             wecom_ws_endpoint=str(_optional(document, "wecom.ws_endpoint", "")),
+            model_provider=str(_optional(document, "model.provider", "deepseek")),
+            model_endpoint=str(_optional(document, "model.endpoint", "")),
+            model_name=str(_optional(document, "model.model_name", "deepseek-chat")),
+            model_api_key_ref=str(_optional(document, "model.api_key_ref", "model.api_key")),
+            model_timeout_ms=int(_optional(document, "model.timeout_ms", 30000)),
+            model_max_rounds=int(_optional(document, "model.max_rounds", 6)),
+            redact_tax_no=bool(_optional(document, "model.redact_policy.tax_no", True)),
+            redact_buyer_name=bool(_optional(document, "model.redact_policy.buyer_name", True)),
+            invoice_default_type=str(_optional(document, "invoice.default_type", "数电普票")),
+            tax_rate_policy=MappingProxyType(
+                {
+                    str(key): str(value)
+                    for key, value in (
+                        _optional(document, "invoice.tax_rate_policy", {"服务费": "0.06"}) or {}
+                    ).items()
+                }
+            ),
             runtime_db_path=_path(document, "storage.local_runtime.path", base_dir),
             archive_path=_path(document, "storage.local_archive.path", base_dir),
             authorized_confirmer_ids=confirmers,

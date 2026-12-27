@@ -11,6 +11,7 @@ from pathlib import Path
 from app.clock import FixedClock, iso
 from app.config.signature import load_key_file, sign_file
 from app.main import App, boot
+from tests.model_support import DefaultTestModel
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "config" / "config.example.json"
 
@@ -34,9 +35,16 @@ def write_config(tmp_path: Path) -> tuple[Path, Path]:
     return config_path, key_path
 
 
-def make_app(tmp_path: Path, sink=None) -> App:
+def make_app(tmp_path: Path, sink=None, *, model=None, tools=None) -> App:
     config_path, key_path = write_config(tmp_path)
-    return boot(config_path, key_file=key_path, clock=clock(), sink=sink)
+    return boot(
+        config_path,
+        key_file=key_path,
+        clock=clock(),
+        sink=sink,
+        model_client=model or DefaultTestModel(),
+        invoice_tools=tools,
+    )
 
 
 class RecordingSink:

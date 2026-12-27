@@ -1,13 +1,10 @@
-"""M1 会话接入层骨架：企微事件帧 → ``SessionEvent`` → 入站守卫 → 业务层。
+"""M1 会话接入层：企微事件帧 → ``SessionEvent`` → 入站守卫 → 模型意图 → 业务层。
 
-骨架只实现"能判定"的部分（§2.1 验收 1/2/3/4）：
+S2 起车道判定只由模型 tool call 决定（路线图 §2.9）：
 
-- 身份五元组缺项 → 拒收；
-- ``chat_type != group`` → 拒收（一期只做内部群）；
-- ``msg_type != text`` → 拒收，且**不下载 media、不入档**；
-- ``event_id`` 重投 → 命中台账唯一键，不再产生第二条回复、第二个任务。
-
-长连接、重连、被动回复窗口属 M1 实现，不在骨架内。
+- 模型没有发起 tool call → 闲聊车道，**不建任务、不加锁**；
+- 模型发起 tool call → 开票车道，槽位齐全建 ``NEED_ORG``，缺槽位建 ``NEED_CLARIFY``；
+- 模型编造客户事实 / 模型或工具失败 → 拦下并原样转述，不写任务。
 """
 
 from __future__ import annotations
@@ -23,7 +20,9 @@ from app.clock import Clock, iso, parse_iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.gateway.reply import Reply, ReplySink
+from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import InvoicePipeline
+from app.orchestrator.slots import IntentOutcome
 from app.storage.db import Database
 from app.storage.repo_ledger import LedgerRepo
 
@@ -82,15 +81,6 @@ def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
     return event
 
 
-def classify_lane(text: str) -> str:
-    """车道判定（占位规则，M2 改由模型 tool call 判定，§2.9.1）。
-
-    骨架只用来演示"对话车道不产生事务"（0 个 InvoiceTask、0 次加锁）。
-    """
-    keywords = ("开票", "开一张", "开张", "开发票", "开 票", "开个票")
-    return "transaction" if any(word in text for word in keywords) else "chat"
-
-
 class SessionGateway:
     def __init__(
         self,
@@ -99,6 +89,7 @@ class SessionGateway:
         ledger: LedgerRepo,
         pipeline: InvoicePipeline,
         state_machine: StateMachine,
+        intent: IntentResolver,
         settings: Any,
         clock: Clock,
         sink: ReplySink,
@@ -107,6 +98,7 @@ class SessionGateway:
         self.ledger = ledger
         self.pipeline = pipeline
         self.state_machine = state_machine
+        self.intent = intent
         self.settings = settings
         self.clock = clock
         self.sink = sink
@@ -131,54 +123,145 @@ class SessionGateway:
             self.sink.send(reply)
             return IngestResult(accepted=False, reply=reply, error_code=rejection.code)
 
-        lane = classify_lane(event.get("text") or "")
-        stored_text = event["text"] if lane == "transaction" else None
+        # 先看幂等键，避免同一条消息重复调用模型。
         with self.db.transaction() as tx:
-            inserted = self.ledger.record(
-                tx,
-                event,
-                lane=lane,
-                decision="accepted",
-                decision_code=None,
-                text=stored_text,
-                text_sha256=hashlib.sha256((event.get("text") or "").encode("utf-8")).hexdigest(),
-                task_id=None,
-                now=now,
-            )
-        if not inserted:
-            return IngestResult(accepted=False, duplicate=True, lane=lane)
+            if self.ledger.by_event(tx, event["event_id"]) is not None:
+                return IngestResult(accepted=False, duplicate=True)
 
-        if lane == "chat":
-            reply = Reply(text="（骨架）对话车道：不建任务、不加锁；真实答疑由 M2 接模型后实现。")
-            self._mark_replied(event["event_id"], "sent")
-            self.sink.send(reply)
-            return IngestResult(accepted=True, lane=lane, reply=reply)
+        outcome = self.intent.resolve(event)
+        lane = outcome.lane
+        if outcome.has_failure:
+            return self._finish_failure(event, outcome, now)
+        if outcome.is_blocked:
+            return self._finish_blocked(event, outcome, now)
+        if outcome.is_chat:
+            return self._finish_chat(event, outcome, now)
+
+        return self._finish_transaction(event, outcome, now)
+
+    # --- 车道分流 -----------------------------------------------------------
+
+    def _finish_chat(self, event: Mapping[str, Any], outcome: IntentOutcome, now: str) -> IngestResult:
+        inserted = self._record(
+            event,
+            lane="chat",
+            decision="accepted",
+            decision_code=None,
+            text=None,
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="chat")
+        reply = Reply(text=outcome.reply_text or "（闲聊）")
+        self._audit_intent(event, outcome, outcome_label="ok", now=now)
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=True, lane="chat", reply=reply)
+
+    def _finish_transaction(
+        self, event: Mapping[str, Any], outcome: IntentOutcome, now: str
+    ) -> IngestResult:
+        extraction = outcome.extraction
+        if extraction is None:
+            return self._finish_failure(event, outcome, now)
+
+        inserted = self._record(
+            event,
+            lane="transaction",
+            decision="accepted",
+            decision_code=None,
+            text=event["text"],
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="transaction")
 
         try:
-            task = self.pipeline.start(event)
+            if extraction.missing:
+                task = self.pipeline.create_clarify(
+                    event,
+                    extraction=extraction,
+                    tool_calls=outcome.tool_calls,
+                    model_input_hash=outcome.model_input_hash,
+                    model_output_hash=outcome.model_output_hash,
+                )
+                reply_text = extraction.clarify_question
+            else:
+                task = self.pipeline.start(
+                    event,
+                    extraction=extraction,
+                    tool_calls=outcome.tool_calls,
+                    model_input_hash=outcome.model_input_hash,
+                    model_output_hash=outcome.model_output_hash,
+                )
+                reply_text = (
+                    "已收到开票请求，主体待定。"
+                    f"任务号末 6 位 {task['task_id'][-6:]}，"
+                    "请在点选入口选择开票主体（凭证 5 分钟内有效）。"
+                )
         except AppError as exc:
             reply = Reply(text=f"处理失败：{exc.code}（{exc.message}）")
+            self._audit_intent(event, outcome, outcome_label="error", now=now, error_code=exc.code)
             self._mark_replied(event["event_id"], "sent")
             self.sink.send(reply)
-            return IngestResult(accepted=True, lane=lane, reply=reply, error_code=exc.code)
+            return IngestResult(
+                accepted=True, lane="transaction", reply=reply, error_code=exc.code
+            )
 
         with self.db.transaction() as tx:
-            self.ledger.attach_task(tx, event["event_id"], task["task_id"], lane=lane)
-
-        reply = Reply(
-            text=(
-                "已收到开票请求，主体待定。"
-                f"任务号末 6 位 {task['task_id'][-6:]}，请在点选入口选择开票主体（凭证 5 分钟内有效）。"
-            ),
-            task_id=task["task_id"],
+            self.ledger.attach_task(tx, event["event_id"], task["task_id"], lane="transaction")
+        self._audit_intent(
+            event,
+            outcome,
+            outcome_label="ok",
+            now=now,
+            extra={"missing": list(extraction.missing), "state": task["state"]},
         )
+        reply = Reply(text=reply_text, task_id=task["task_id"])
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=True, lane="transaction", task_id=task["task_id"], reply=reply)
+
+    def _finish_blocked(self, event: Mapping[str, Any], outcome: IntentOutcome, now: str) -> IngestResult:
+        code = outcome.blocked_code or "MODEL_FACT_UNVERIFIED"
+        inserted = self._record(
+            event,
+            lane="transaction",
+            decision="rejected",
+            decision_code=code,
+            text=None,
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="transaction")
+        reply = Reply(text=outcome.blocked_text or "模型输出未通过核验，已拦下。")
+        self._audit_intent(event, outcome, outcome_label="denied", now=now, error_code=code)
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=False, lane="transaction", reply=reply, error_code=code)
+
+    def _finish_failure(self, event: Mapping[str, Any], outcome: IntentOutcome, now: str) -> IngestResult:
+        code = outcome.failure_code or "MODEL_CALL_FAILED"
+        inserted = self._record(
+            event,
+            lane=outcome.lane,
+            decision="rejected",
+            decision_code=code,
+            text=None,
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane=outcome.lane)
+        reply = Reply(text=outcome.failure_text or "模型调用失败")
+        self._audit_intent(event, outcome, outcome_label="error", now=now, error_code=code)
         self._mark_replied(event["event_id"], "sent")
         self.sink.send(reply)
         return IngestResult(
-            accepted=True,
-            lane=lane,
-            task_id=task["task_id"],
-            reply=reply,
+            accepted=False, lane=outcome.lane, reply=reply, error_code=code
         )
 
     # --- 内部 ---------------------------------------------------------------
@@ -217,6 +300,30 @@ class SessionGateway:
             )
         return None
 
+    def _record(
+        self,
+        event: Mapping[str, Any],
+        *,
+        lane: str | None,
+        decision: str,
+        decision_code: str | None,
+        text: str | None,
+        task_id: str | None,
+        now: str,
+    ) -> bool:
+        with self.db.transaction() as tx:
+            return self.ledger.record(
+                tx,
+                event,
+                lane=lane,
+                decision=decision,
+                decision_code=decision_code,
+                text=text,
+                text_sha256=hashlib.sha256((event.get("text") or "").encode("utf-8")).hexdigest(),
+                task_id=task_id,
+                now=now,
+            )
+
     def _record_rejected(self, event: Mapping[str, Any], rejection: AppError, now: str) -> bool:
         with self.db.transaction() as tx:
             inserted = self.ledger.record(
@@ -249,6 +356,41 @@ class SessionGateway:
                     detail={"msg_type": event.get("msg_type"), "chat_type": event.get("chat_type")},
                 )
         return inserted
+
+    def _audit_intent(
+        self,
+        event: Mapping[str, Any],
+        outcome: IntentOutcome,
+        *,
+        outcome_label: str,
+        now: str,
+        error_code: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        detail: dict[str, Any] = {
+            "tool_calls": [str(item.get("tool")) for item in outcome.tool_calls],
+            "tool_count": len(outcome.tool_calls),
+        }
+        if extra:
+            detail.update(extra)
+        with self.db.transaction() as tx:
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=event.get("user_id") or "system",
+                action="intent.resolve",
+                outcome=outcome_label,
+                trace_id=event.get("trace_id"),
+                event_id=event["event_id"],
+                corpid=event.get("corpid"),
+                chat_id=event.get("chat_id"),
+                user_id=event.get("user_id"),
+                lane=outcome.lane or "system",
+                object_type="session_event",
+                object_id=event["event_id"],
+                error_code=error_code,
+                detail=detail,
+            )
 
     def _mark_replied(self, event_id: str, state: str) -> None:
         with self.db.transaction() as tx:

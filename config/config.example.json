@@ -13,7 +13,7 @@
   },
   "model": {
     "provider": "deepseek",
-    "endpoint": "https://api.example.local/v1",
+    "endpoint": "https://api.deepseek.com/v1",
     "model_name": "deepseek-chat",
     "api_key_ref": "model.api_key",
     "timeout_ms": 30000,

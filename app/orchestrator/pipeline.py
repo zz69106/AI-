@@ -1,12 +1,11 @@
-"""M2 开票业务层骨架：一条消息 → 一个任务 → 主体绑定 → 试算 → 草稿 → 待确认。
+"""M2 开票业务层：一条消息 → 一个任务 → 主体绑定 → 试算 → 草稿 → 待确认。
 
-骨架只把**主链路骨架**接通，并把每个"业务判断"留成独立方法，方便 M2 按状态机逐段补齐：
+S2 把「真实意图解析」接到了 ``IntentResolver``：本模块只接收已经过模型 + 代码校验的
+``InvoiceExtraction``，不再自己做正则解析，也不判断车道。
 
-``start`` → ``issue_ticket`` → ``redeem_ticket`` → ``quote`` → ``draft`` → ``request_confirm``
-
-刻意没做（属 M2 正式实现，见骨架方案 §7）：
-- 真实意图解析（模型 + 脱敏）；这里的 ``parse_command_stub`` 只是正则占位；
-- 澄清分支 ``NEED_CLARIFY``、确认/撤回、``WAIT_AUTH``、``SUBMITTING`` 与 ``UNKNOWN`` 的落定；
+刻意没做（属后续阶段）：
+- 澄清后的多轮续填（S2 只落 ``NEED_CLARIFY`` 并追问一次）；
+- 确认/撤回、``WAIT_AUTH``、``SUBMITTING`` 与 ``UNKNOWN`` 的落定；
 - 日累计限额、票据产物落盘与分发。
 """
 
@@ -15,12 +14,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import re
 import secrets
 import sqlite3
 import uuid
-from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any, Mapping
 
 from contracts.validator import (
@@ -33,7 +29,9 @@ from app.clock import Clock, iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.gateway.reply import Reply
+from app.orchestrator.money import split_amount, yuan
 from app.orchestrator.ports import LemonPort
+from app.orchestrator.slots import InvoiceExtraction
 from app.storage.db import Database
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_ledger import LedgerRepo
@@ -43,60 +41,16 @@ from app.storage.repo_ticket import TicketRepo
 
 ORG_PENDING_MINUTES = 30
 TICKET_TTL_SECONDS = 300
-TAX_RATE = Decimal("0.06")
-
-_BUYER_RE = re.compile(r"(?:给|为)\s*([^\s，,、（(]+)")
-_TAX_NO_RE = re.compile(r"[0-9A-Z]{15,20}")
-_AMOUNT_RE = re.compile(r"([0-9]+(?:\.[0-9]{1,2})?)\s*元")
-
-
-@dataclass(frozen=True)
-class Slots:
-    buyer_name: str
-    buyer_tax_no: str
-    amount_with_tax: int
-    invoice_type: str
-    raw_command: str
-
-
-def parse_command_stub(text: str) -> Slots | None:
-    """正则占位解析（**不是** M2 的最终实现，只为把骨架跑通）。"""
-    buyer_match = _BUYER_RE.search(text)
-    tax_match = _TAX_NO_RE.search(text)
-    amount_match = _AMOUNT_RE.search(text)
-    if not (buyer_match and tax_match and amount_match):
-        return None
-    amount = int((Decimal(amount_match.group(1)) * 100).to_integral_value(rounding="ROUND_HALF_UP"))
-    invoice_type = "数电专票" if "专票" in text else "数电普票"
-    return Slots(
-        buyer_name=buyer_match.group(1).strip(),
-        buyer_tax_no=tax_match.group(0),
-        amount_with_tax=amount,
-        invoice_type=invoice_type,
-        raw_command=text,
-    )
 
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def yuan(cents: int) -> str:
-    return f"{Decimal(cents) / 100:.2f} 元"
-
-
 def mask_name(name: str) -> str:
     if len(name) <= 2:
         return name[:1] + "*"
     return name[:2] + "*" * (len(name) - 3) + name[-1]
-
-
-def split_amount(amount_with_tax: int, rate: Decimal) -> tuple[int, int]:
-    """价税合计 → (不含税, 税额)，按 round-half-up 归到分，整数运算不碰浮点。"""
-    numerator = amount_with_tax * int(rate * 100)
-    denominator = 100 + int(rate * 100)
-    tax = (numerator + denominator // 2) // denominator
-    return amount_with_tax - tax, tax
 
 
 class InvoicePipeline:
@@ -128,71 +82,62 @@ class InvoicePipeline:
     def _now(self) -> str:
         return iso(self.clock.now())
 
-    # --- 1. 接收 → 任务（NEED_ORG）-------------------------------------------
+    # --- 1. 接收 → 任务（NEED_ORG / NEED_CLARIFY）----------------------------
 
-    def start(self, event: Mapping[str, Any]) -> dict[str, Any]:
+    def start(
+        self,
+        event: Mapping[str, Any],
+        *,
+        extraction: InvoiceExtraction,
+        tool_calls: tuple[Mapping[str, Any], ...] = (),
+        model_input_hash: str = "",
+        model_output_hash: str = "",
+    ) -> dict[str, Any]:
+        """模型已判定开票且槽位齐全：建任务并停在 ``NEED_ORG``。"""
         with self.db.transaction() as tx:
             gate = self._gate(tx)
         if gate is not None:
             raise gate
-        slots = parse_command_stub(event.get("text") or "")
-        if slots is None:
-            raise AppError("ORC-001", "槽位缺失：需要「买方名称 + 税号 + 金额」", doc_ref="§3.5")
-        if slots.amount_with_tax > self.settings.max_amount_per_invoice:
+        if extraction.missing or extraction.amount_with_tax is None:
+            raise AppError("ORC-001", "槽位缺失：需要「购方 + 含税金额」", doc_ref="§3.5")
+        if extraction.amount_with_tax > self.settings.max_amount_per_invoice:
             raise AppError(
                 "INV-2002",
-                f"单笔金额 {yuan(slots.amount_with_tax)} 超过上限 {yuan(self.settings.max_amount_per_invoice)}",
+                f"单笔金额 {yuan(extraction.amount_with_tax)} 超过上限 "
+                f"{yuan(self.settings.max_amount_per_invoice)}",
                 doc_ref="§3.5",
             )
 
         now = self._now()
-        net, tax = split_amount(slots.amount_with_tax, TAX_RATE)
+        rate = self.settings.tax_rate_for(extraction.item_name)
+        net, tax = split_amount(extraction.amount_with_tax, rate)
         items = [
             {
                 "line_no": 1,
-                "name": "服务费",
+                "name": extraction.item_name,
                 "unit": "项",
                 "qty": 1,
                 "unit_price": net,
-                "tax_rate": float(TAX_RATE),
+                "tax_rate": float(rate),
                 "amount": net,
                 "tax_amount": tax,
             }
         ]
-        document = {
-            "schema_version": "invoice_task/1",
-            "task_id": str(uuid.uuid4()),
-            "trace_id": event["trace_id"],
-            "event_id": event["event_id"],
-            "tenant_id": self.settings.tenant_id,
-            "org_id": None,
-            "seller_name": "",
-            "seller_tax_no": "",
-            "invoice_type": slots.invoice_type,
-            "buyer_name": slots.buyer_name,
-            "buyer_tax_no": slots.buyer_tax_no,
-            "buyer_source": "manual",
-            "items": items,
-            "amount_total": net,
-            "tax_total": tax,
-            "amount_with_tax": slots.amount_with_tax,
-            "raw_command": slots.raw_command,
-            "parsed_by": "rule",
-            "redact_applied": True,
-            "state": "NEED_ORG",
-            "state_history": [],
-            "org_pending": {"since": now, "expire_at": iso(plus(self.clock.now(), minutes=ORG_PENDING_MINUTES))},
-            "degraded": False,
-            "confirm_mode": self.settings.confirm_mode,
-            "attempt": 0,
-            "max_attempt": 3,
-            "model_input_hash": _sha256("rule-parse:" + (event.get("text") or "")),
-            "model_output_hash": _sha256(json.dumps(items, ensure_ascii=False, sort_keys=True)),
-            "tool_calls": [],
-            "archive_state": "PENDING",
-            "created_at": now,
-            "updated_at": now,
-            "terminal_at": None,
+        document = self._base_document(
+            event,
+            extraction=extraction,
+            items=items,
+            amount_total=net,
+            tax_total=tax,
+            amount_with_tax=extraction.amount_with_tax,
+            now=now,
+            tool_calls=tool_calls,
+            model_input_hash=model_input_hash,
+            model_output_hash=model_output_hash,
+        )
+        document["org_pending"] = {
+            "since": now,
+            "expire_at": iso(plus(self.clock.now(), minutes=ORG_PENDING_MINUTES)),
         }
         envelope = {
             "corpid": event["corpid"],
@@ -209,6 +154,103 @@ class InvoicePipeline:
                 ("NEED_ORG", "need_org", "system"),
             ],
         )
+
+    def create_clarify(
+        self,
+        event: Mapping[str, Any],
+        *,
+        extraction: InvoiceExtraction,
+        tool_calls: tuple[Mapping[str, Any], ...] = (),
+        model_input_hash: str = "",
+        model_output_hash: str = "",
+    ) -> dict[str, Any]:
+        """模型已进开票车道但槽位不全：建 ``NEED_CLARIFY`` 任务，不占锁。"""
+        with self.db.transaction() as tx:
+            gate = self._gate(tx)
+        if gate is not None:
+            raise gate
+        now = self._now()
+        document = self._base_document(
+            event,
+            extraction=extraction,
+            items=[],
+            amount_total=0,
+            tax_total=0,
+            amount_with_tax=extraction.amount_with_tax or 0,
+            now=now,
+            tool_calls=tool_calls,
+            model_input_hash=model_input_hash,
+            model_output_hash=model_output_hash,
+        )
+        envelope = {
+            "corpid": event["corpid"],
+            "chat_id": event["chat_id"],
+            "chat_type": event["chat_type"],
+            "initiator_user_id": event["user_id"],
+        }
+        return self.sm.create(
+            document,
+            envelope,
+            steps=[
+                ("RECEIVED", "ingress", event["user_id"]),
+                (
+                    "NEED_CLARIFY",
+                    "clarify",
+                    "system",
+                    "missing=" + ",".join(extraction.missing or ("unknown",)),
+                ),
+            ],
+        )
+
+    def _base_document(
+        self,
+        event: Mapping[str, Any],
+        *,
+        extraction: InvoiceExtraction,
+        items: list[dict[str, Any]],
+        amount_total: int,
+        tax_total: int,
+        amount_with_tax: int,
+        now: str,
+        tool_calls: tuple[Mapping[str, Any], ...],
+        model_input_hash: str,
+        model_output_hash: str,
+    ) -> dict[str, Any]:
+        document: dict[str, Any] = {
+            "schema_version": "invoice_task/1",
+            "task_id": str(uuid.uuid4()),
+            "trace_id": event["trace_id"],
+            "event_id": event["event_id"],
+            "tenant_id": self.settings.tenant_id,
+            "org_id": None,
+            "seller_name": "",
+            "seller_tax_no": "",
+            "invoice_type": extraction.invoice_type,
+            "buyer_name": extraction.buyer_name,
+            "buyer_tax_no": extraction.buyer_tax_no,
+            "buyer_source": "history" if extraction.buyer_verified else "manual",
+            "items": items,
+            "amount_total": amount_total,
+            "tax_total": tax_total,
+            "amount_with_tax": amount_with_tax,
+            "raw_command": str(event.get("text") or ""),
+            "parsed_by": "model",
+            "redact_applied": True,
+            "degraded": False,
+            "confirm_mode": self.settings.confirm_mode,
+            "attempt": 0,
+            "max_attempt": 3,
+            "model_input_hash": model_input_hash or _sha256("model:" + str(event.get("text") or "")),
+            "model_output_hash": model_output_hash or _sha256(json.dumps(items, ensure_ascii=False, sort_keys=True)),
+            "tool_calls": [dict(item) for item in tool_calls],
+            "archive_state": "PENDING",
+            "created_at": now,
+            "updated_at": now,
+            "terminal_at": None,
+        }
+        if extraction.model_confidence is not None:
+            document["model_confidence"] = extraction.model_confidence
+        return document
 
     # --- 2. 点选主体（出票 + 兑换）------------------------------------------
 
@@ -289,6 +331,7 @@ class InvoicePipeline:
                     org_id=ticket["org_id"],
                     tenant_id=self.settings.tenant_id,
                     task=task,
+                    now=self.clock.now(),
                 )
             except ContractValidationError as exc:
                 code = exc.error_codes[0] if exc.error_codes else exc.issues[0].rule

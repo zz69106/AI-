@@ -52,9 +52,9 @@ class StateMachine:
         document: Mapping[str, Any],
         envelope: Mapping[str, Any],
         *,
-        steps: Sequence[tuple[str, str, str]],
+        steps: Sequence[tuple],
     ) -> dict[str, Any]:
-        """``steps``：``[(state, event, by), ...]``，第一条必须是 ``RECEIVED``。
+        """``steps``：``[(state, event, by[, reason]), ...]``，第一条必须是 ``RECEIVED``。
 
         一次性把「收到 → 解析 → 主体待定」落库，避免出现半成品行；
         最终 ``state`` 取最后一步，历史与 ``state_transition`` 同步。
@@ -62,7 +62,12 @@ class StateMachine:
         if not steps or steps[0][0] != "RECEIVED":
             raise ValueError("建单第一步必须是 RECEIVED")
         now = iso(self.clock.now())
-        history = [{"state": state, "at": now, "by": by} for state, _event, by in steps]
+        history = []
+        for step in steps:
+            entry: dict[str, Any] = {"state": step[0], "at": now, "by": step[2]}
+            if len(step) > 3 and step[3]:
+                entry["reason"] = step[3]
+            history.append(entry)
         doc = {
             **document,
             "state": steps[-1][0],
@@ -80,7 +85,8 @@ class StateMachine:
         with self.db.transaction() as tx:
             self.tasks.create(tx, doc, envelope)
             previous: str | None = None
-            for seq, (state, event, by) in enumerate(steps, start=1):
+            for seq, step in enumerate(steps, start=1):
+                state, event, by = step[0], step[1], step[2]
                 self.tasks.insert_transition(
                     tx,
                     task_id=doc["task_id"],

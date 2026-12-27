@@ -8,6 +8,7 @@ import pytest
 
 from app.clock import iso
 from app.gateway.session import build_event
+from app.orchestrator.slots import InvoiceExtraction
 from tests.skeleton_support import ORDER_TEXT, clock, frame, make_app, seed_org
 
 EXPECTED_TABLES = {
@@ -33,7 +34,17 @@ EXPECTED_TABLES = {
 
 def _start_task(app):
     event = build_event(frame(ORDER_TEXT), now=iso(clock().now()))
-    return app.pipeline.start(event)
+    return app.pipeline.start(
+        event,
+        extraction=InvoiceExtraction(
+            buyer_name="杭州测试贸易有限公司",
+            buyer_tax_no="91330100MA2TEST01X",
+            amount_with_tax=100000,
+            invoice_type="数电普票",
+            item_name="服务费",
+            buyer_verified=True,
+        ),
+    )
 
 
 def test_migration_creates_expected_tables_and_seeds_flags(tmp_path):
