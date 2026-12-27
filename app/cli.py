@@ -21,6 +21,7 @@ from app.clock import iso
 from app.config.loader import load_config
 from app.config.secrets import EnvSecretProvider
 from app.config.signature import load_key_file, sign_file
+from app.console import DEFAULT_HOST, DEFAULT_PORT, ConsoleServer
 from app.errors import AppError
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_reply import AibotReplySink
@@ -547,6 +548,34 @@ def cmd_serve_wecom(args: argparse.Namespace) -> int:
         app.close()
 
 
+def cmd_serve_console(args: argparse.Namespace) -> int:
+    """启动本机看板（独立进程，只绑回环，口令换 cookie）。"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    loaded = load_config(args.config, key_file=args.key_file)
+    server = ConsoleServer(settings=loaded.settings)
+    try:
+        server.bind(args.host, args.port)
+    except AppError as exc:
+        print(f"启动失败：{exc}", file=sys.stderr)
+        return exc.exit_code
+
+    print()
+    print(f"看板地址：{server.base_url}/")
+    print(f"一次性口令：{server.token.value}")
+    print("口令只在本进程本次启动内有效；浏览器用口令换 HttpOnly + SameSite=Strict cookie。")
+    print("日志不记录口令与 cookie；看板只监听回环地址，按 Ctrl+C 停止。")
+    print()
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止看板。")
+    return 0
+
+
 def cmd_show_task(args: argparse.Namespace) -> int:
     app = _open_app(args)
     try:
@@ -793,6 +822,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--lock-file", default=None, help="单实例锁文件，默认在运行库同目录")
     p.set_defaults(func=cmd_serve_wecom)
+
+    p = sub.add_parser("serve-console", help="启动本机看板（独立进程，只绑回环）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="监听地址，只允许 127.0.0.1 / localhost（禁止 0.0.0.0）",
+    )
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"默认 {DEFAULT_PORT}")
+    p.set_defaults(func=cmd_serve_console)
 
     return parser
 

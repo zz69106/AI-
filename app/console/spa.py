@@ -1,0 +1,825 @@
+"""单页应用：所有样式与脚本内联，不引 CDN（本机可能没有外网）。
+
+页面本身是静态 HTML，不含任何业务数据；数据一律经 ``/api/*`` 拉取，
+所以同一个页面既能显示登录表单，也能显示看板。
+"""
+
+PAGE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本机看板 · AI 自动开票</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #ffffff; --line: #e3e6ea; --text: #1d2129;
+    --muted: #6b7280; --accent: #2563eb; --accent-weak: #e8efff;
+    --ok: #15803d; --warn: #b45309; --bad: #b91c1c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 18px; background: #111827; color: #f9fafb;
+  }
+  header .brand { font-weight: 600; letter-spacing: .3px; }
+  header .right { display: flex; align-items: center; gap: 8px; }
+  main { padding: 18px; max-width: 1400px; margin: 0 auto; }
+  h1, h2, h3 { margin: 0; font-weight: 600; }
+  h2 { font-size: 16px; }
+  h3 { font-size: 14px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .hidden { display: none !important; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .card.login { max-width: 460px; margin: 8vh auto; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .grow { flex: 1 1 auto; }
+  button {
+    font: inherit; border: 1px solid var(--accent); background: var(--accent); color: #fff;
+    padding: 6px 12px; border-radius: 8px; cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  button.ghost { background: transparent; color: #f9fafb; border-color: #4b5563; }
+  button.ghost.dark { color: var(--text); border-color: var(--line); }
+  button.link { background: transparent; color: var(--accent); border-color: transparent; padding: 2px 6px; }
+  input, select, textarea {
+    font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+    background: #fff; color: var(--text); max-width: 100%;
+  }
+  input[type=password], input[type=text] { min-width: 220px; }
+  textarea { min-width: 320px; min-height: 72px; }
+  nav#tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  nav#tabs button {
+    background: #fff; color: var(--text); border-color: var(--line);
+  }
+  nav#tabs button.active { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); }
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+    background: #eef1f5; color: #374151;
+  }
+  .badge.required { background: #fff4e5; color: var(--warn); }
+  .badge.ok { background: #e7f6ec; color: var(--ok); }
+  .badge.bad { background: #fdecec; color: var(--bad); }
+  .state-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .state-card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .state-card.required { border-color: #f3c58a; box-shadow: 0 0 0 1px #fdf0dc inset; }
+  .state-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .task {
+    border-top: 1px dashed var(--line); padding: 8px 0; font-size: 13px;
+  }
+  .task:first-of-type { border-top: 0; }
+  .task .line1 { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .task .amount { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .task .meta { color: var(--muted); font-size: 12px; }
+  .task .ops { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+  .todo-group { margin-bottom: 16px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 4px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: #fafbfc; }
+  pre.detail { margin: 4px 0 0; padding: 8px; background: #f7f8fa; border-radius: 6px;
+    white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .metric { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .metric .k { color: var(--muted); font-size: 12px; }
+  .metric .v { font-size: 18px; font-weight: 600; margin-top: 4px; word-break: break-all; }
+  .alert { border-left: 3px solid var(--warn); padding: 6px 10px; background: #fffaf2; border-radius: 6px; margin-bottom: 6px; }
+  .alert.block { border-color: var(--bad); background: #fff5f5; }
+  .notice { margin: 0 0 12px; padding: 8px 12px; border-radius: 8px; background: var(--accent-weak); color: #1e3a8a; }
+  .notice.error { background: #fdecec; color: var(--bad); }
+  dialog { border: 0; border-radius: 12px; padding: 0; box-shadow: 0 20px 50px rgba(0,0,0,.25); max-width: 560px; width: 92vw; }
+  dialog::backdrop { background: rgba(15,23,42,.45); }
+  dialog .dlg-body { padding: 16px; }
+  dialog .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field input, .field select, .field textarea { width: 100%; }
+  code { background: #f1f3f6; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">AI 自动开票 · 本机看板</div>
+  <div class="right">
+    <span id="who" class="small muted"></span>
+    <button id="refresh" class="ghost">刷新</button>
+    <button id="logout" class="ghost hidden">退出</button>
+  </div>
+</header>
+<main>
+  <div id="notice" class="notice hidden"></div>
+
+  <section id="login" class="card login hidden">
+    <h2>输入启动时打印的一次性口令</h2>
+    <p class="muted small">口令打印在看板进程的控制台（stdout），只在本进程本次启动内有效；日志不记录口令。</p>
+    <form id="loginForm" class="row">
+      <input id="token" type="password" autocomplete="one-time-code" placeholder="一次性口令" autofocus>
+      <button type="submit">登录</button>
+    </form>
+    <p id="loginMsg" class="small" style="color: var(--bad)"></p>
+  </section>
+
+  <section id="app" class="hidden">
+    <nav id="tabs">
+      <button data-tab="board" class="active">任务看板</button>
+      <button data-tab="todo">待办队列</button>
+      <button data-tab="ledger">台账</button>
+      <button data-tab="health">备份健康</button>
+      <button data-tab="audit">审计查询</button>
+    </nav>
+    <div id="view"></div>
+  </section>
+</main>
+
+<dialog id="reconcileDialog">
+  <form method="dialog">
+    <div class="dlg-body">
+      <h2>UNKNOWN 人工对账</h2>
+      <p class="muted small" id="reconcileTask"></p>
+      <div class="field">
+        <label for="reconcileConclusion">结论</label>
+        <select id="reconcileConclusion">
+          <option value="SUCCEEDED">已成功（SUCCEEDED）</option>
+          <option value="FAILED_FINAL">最终失败（FAILED_FINAL）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="reconcileEvidence">对账依据（必填：税局流水号 / 查询结果 / 截图编号）</label>
+        <textarea id="reconcileEvidence" placeholder="例：电子税务局查询截图 20261227-001，发票号 2444xxxx"></textarea>
+      </div>
+      <p class="muted small">只有 UNKNOWN 能落定；落定后进入终态，不可再改。</p>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" class="ghost dark">取消</button>
+      <button type="button" id="reconcileSubmit">提交对账</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="backfillDialog">
+  <form method="dialog">
+    <div class="dlg-body">
+      <h2>补录发票产物</h2>
+      <p class="muted small" id="backfillTask"></p>
+      <div class="field">
+        <label for="backfillPdf">PDF（必选）</label>
+        <input id="backfillPdf" type="file" accept="application/pdf,.pdf">
+      </div>
+      <div class="field">
+        <label for="backfillOfd">OFD（可选）</label>
+        <input id="backfillOfd" type="file" accept=".ofd">
+      </div>
+      <div class="field">
+        <label for="backfillXml">XML（可选）</label>
+        <input id="backfillXml" type="file" accept=".xml,application/xml">
+      </div>
+      <p class="muted small">补录走既有存档服务：只接受 SUCCEEDED 且 archive_state=PENDING 的任务，不覆盖已有产物。</p>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" class="ghost dark">取消</button>
+      <button type="button" id="backfillSubmit">上传补录</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+(function () {
+  "use strict";
+
+  var meta = null;
+  var tab = "board";
+  var loginState = { authenticated: false };
+  var pendingTaskId = null;
+  var filters = {
+    ledger: { state: "", since: "", until: "", limit: "50" },
+    audit: { taskId: "", action: "", since: "", until: "", limit: "100" }
+  };
+
+  var $ = function (sel) { return document.querySelector(sel); };
+
+  function el(tag, attrs) {
+    var node = document.createElement(tag);
+    var children = Array.prototype.slice.call(arguments, 2);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        if (value === null || value === undefined) return;
+        if (key === "class") node.className = value;
+        else if (key === "text") node.textContent = value;
+        else if (key.indexOf("on") === 0) node.addEventListener(key.slice(2), value);
+        else node.setAttribute(key, value);
+      });
+    }
+    children.forEach(function (child) {
+      if (child === null || child === undefined) return;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    });
+    return node;
+  }
+
+  function showNotice(message, isError) {
+    var box = $("#notice");
+    if (!message) { box.className = "notice hidden"; box.textContent = ""; return; }
+    box.textContent = message;
+    box.className = "notice" + (isError ? " error" : "");
+  }
+
+  function api(path, options) {
+    options = options || {};
+    var init = { method: options.method || "GET", credentials: "same-origin", headers: {} };
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(path, init).then(function (res) {
+      if (res.status === 401) {
+        loginState.authenticated = false;
+        showLogin();
+        return Promise.reject(new Error("未认证"));
+      }
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          var message = (data && data.error && data.error.message) || ("HTTP " + res.status);
+          throw new Error(message);
+        }
+        return data;
+      });
+    });
+  }
+
+  function post(path, body) { return api(path, { method: "POST", body: body }); }
+
+  function stateLabel(state) {
+    if (!meta) return state;
+    var found = null;
+    meta.states.forEach(function (item) { if (item.state === state) found = item; });
+    return found ? found.label : state;
+  }
+
+  function duration(seconds) {
+    seconds = Math.max(0, Math.floor(seconds || 0));
+    if (seconds < 60) return seconds + " 秒";
+    var minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + " 分钟";
+    var hours = Math.floor(minutes / 60);
+    if (hours < 24) return hours + " 小时 " + (minutes % 60) + " 分";
+    return Math.floor(hours / 24) + " 天 " + (hours % 24) + " 小时";
+  }
+
+  function ageSpan(iso) {
+    var node = el("span", { class: "age", "data-since": iso || "", text: "—" });
+    return node;
+  }
+
+  function tick() {
+    var now = Date.now();
+    document.querySelectorAll("[data-since]").forEach(function (node) {
+      var since = node.getAttribute("data-since");
+      if (!since) return;
+      var parsed = Date.parse(since);
+      if (isNaN(parsed)) return;
+      node.textContent = duration((now - parsed) / 1000);
+    });
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    var date = new Date(iso);
+    return isNaN(date.getTime()) ? iso : date.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function actionButton(name, taskId) {
+    if (name === "resend_pdf") return el("button", { class: "link", text: "重发 PDF", onclick: function () { resend(taskId); } });
+    if (name === "regenerate_short_link") return el("button", { class: "link", text: "重生成短链", onclick: function () { shortLink(taskId); } });
+    if (name === "reconcile_unknown") return el("button", { class: "link", text: "确认对账", onclick: function () { openReconcile(taskId); } });
+    if (name === "backfill") return el("button", { class: "link", text: "补录产物", onclick: function () { openBackfill(taskId); } });
+    return null;
+  }
+
+  function taskCard(task, withHint) {
+    var ops = el("div", { class: "ops" });
+    (task.actions || []).forEach(function (name) {
+      var button = actionButton(name, task.task_id);
+      if (button) ops.appendChild(button);
+    });
+    var line1 = el("div", { class: "line1" },
+      el("span", { class: "amount", text: task.amount_display }),
+      el("span", { text: task.buyer_name }),
+      el("span", { class: "badge", text: "尾号 " + task.task_tail6 }),
+      task.invoice_no ? el("span", { class: "badge ok", text: task.invoice_no }) : null
+    );
+    var metaLine = el("div", { class: "meta" },
+      "停留 ", ageSpan(task.state_since),
+      task.seller_name ? " · 销方 " + task.seller_name : "",
+      task.archive_state && task.archive_state !== "PENDING" ? " · 存档 " + task.archive_state : "",
+      task.expire_at ? " · 期限 " + fmtTime(task.expire_at) : "",
+      task.last_error_code ? " · " + task.last_error_code : ""
+    );
+    return el("div", { class: "task" }, line1,
+      withHint && task.hint ? el("div", { class: "meta", text: task.hint }) : null,
+      metaLine,
+      ops.childNodes.length ? ops : null
+    );
+  }
+
+  // --- 视图 -----------------------------------------------------------------
+
+  function renderBoard(data) {
+    var view = $("#view");
+    view.innerHTML = "";
+    view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
+      el("h2", { text: "任务看板" }),
+      el("span", { class: "muted small", text: "按状态分组；停留时长从进入当前状态算起" })
+    ));
+    var grid = el("div", { class: "state-grid" });
+    data.states.forEach(function (group) {
+      var card = el("div", { class: "state-card" + (group.required ? " required" : "") });
+      card.appendChild(el("div", { class: "state-head" },
+        el("div", { class: "row" },
+          el("h3", { text: group.label }),
+          el("span", { class: "badge", text: group.state }),
+          group.required ? el("span", { class: "badge required", text: "必须关注" }) : null
+        ),
+        el("span", { class: "badge" + (group.count ? "" : " muted"), text: String(group.count) })
+      ));
+      if (!group.tasks.length) {
+        card.appendChild(el("div", { class: "empty", text: "无任务" }));
+      } else {
+        group.tasks.forEach(function (task) { card.appendChild(taskCard(task, false)); });
+        if (group.truncated) card.appendChild(el("div", { class: "empty", text: "只显示前 " + group.tasks.length + " 条，去台账看全部" }));
+      }
+      grid.appendChild(card);
+    });
+    view.appendChild(grid);
+    tick();
+  }
+
+  function renderTodo(data) {
+    var view = $("#view");
+    view.innerHTML = "";
+    view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
+      el("h2", { text: "待办队列" }),
+      el("span", { class: "muted small", text: "共 " + data.total + " 项；只列需要人处理的任务" })
+    ));
+    data.groups.forEach(function (group) {
+      var box = el("div", { class: "card todo-group" });
+      box.appendChild(el("div", { class: "state-head" },
+        el("div", { class: "row" },
+          el("h3", { text: group.title }),
+          el("span", { class: "badge", text: String(group.items.length) })
+        ),
+        el("span", { class: "muted small", text: group.description })
+      ));
+      if (!group.items.length) {
+        box.appendChild(el("div", { class: "empty", text: "无待办" }));
+      } else {
+        group.items.forEach(function (task) { box.appendChild(taskCard(task, true)); });
+      }
+      view.appendChild(box);
+    });
+    tick();
+  }
+
+  function renderLedger(data) {
+    var view = $("#view");
+    view.innerHTML = "";
+    var stateOptions = el("option", { value: "", text: "全部状态" });
+    var select = el("select", { id: "ledgerState" }, stateOptions);
+    (meta ? meta.states : []).forEach(function (item) {
+      select.appendChild(el("option", { value: item.state, text: item.label + "（" + item.state + "）" }));
+    });
+    select.value = filters.ledger.state;
+    var since = el("input", { id: "ledgerSince", type: "datetime-local", value: filters.ledger.since });
+    var until = el("input", { id: "ledgerUntil", type: "datetime-local", value: filters.ledger.until });
+    var limit = el("input", { id: "ledgerLimit", type: "number", min: "1", max: "500", value: filters.ledger.limit, style: "width:90px" });
+    var form = el("form", { class: "row", style: "margin-bottom:10px" },
+      select, since, until, limit,
+      el("button", { type: "submit", text: "筛选" }),
+      el("span", { class: "muted small", text: "共 " + data.total + " 条，显示 " + data.items.length + " 条" })
+    );
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      filters.ledger = {
+        state: select.value,
+        since: since.value,
+        until: until.value,
+        limit: limit.value || "50"
+      };
+      loadLedger();
+    });
+    view.appendChild(el("div", { class: "card" },
+      el("div", { class: "row", style: "margin-bottom:10px" },
+        el("h2", { text: "台账" }),
+        el("span", { class: "muted small", text: "最近任务，可按状态与创建时间筛选" })
+      ),
+      form,
+      ledgerTable(data.items)
+    ));
+    tick();
+  }
+
+  function ledgerTable(items) {
+    if (!items.length) return el("div", { class: "empty", text: "没有匹配的任务" });
+    var head = el("tr", null,
+      ["创建时间", "尾号", "状态", "购方", "销方", "金额", "存档", "发票号", "停留", "可用动作"].map(function (text) {
+        return el("th", { text: text });
+      })
+    );
+    var body = el("tbody");
+    items.forEach(function (task) {
+      var ops = el("td");
+      (task.actions || []).forEach(function (name) {
+        var button = actionButton(name, task.task_id);
+        if (button) ops.appendChild(button);
+      });
+      var row = el("tr", { class: "clickable" },
+        el("td", { text: fmtTime(task.created_at) }),
+        el("td", { text: task.task_tail6 }),
+        el("td", { text: stateLabel(task.state) + "（" + task.state + "）" }),
+        el("td", { text: task.buyer_name }),
+        el("td", { text: task.seller_name || "—" }),
+        el("td", { text: task.amount_display }),
+        el("td", { text: task.archive_state || "—" }),
+        el("td", { text: task.invoice_no || "—" }),
+        el("td", null, ageSpan(task.state_since)),
+        ops
+      );
+      row.addEventListener("click", function (event) {
+        if (event.target.closest("button")) return;
+        showTask(task.task_id);
+      });
+      body.appendChild(row);
+    });
+    return el("table", null, el("thead", null, head), body);
+  }
+
+  function metric(key, value, extraClass) {
+    return el("div", { class: "metric" },
+      el("div", { class: "k", text: key }),
+      el("div", { class: "v" + (extraClass ? " " + extraClass : ""), text: value })
+    );
+  }
+
+  function renderHealth(data) {
+    var view = $("#view");
+    view.innerHTML = "";
+    var last = data.last_backup;
+    var metrics = el("div", { class: "metrics" },
+      metric("最后一次成功备份", last ? fmtTime(last.finished_at) : "从未成功备份",
+        last ? "" : "muted"),
+      metric("最近可读校验时间", data.last_verified_readable_at ? fmtTime(data.last_verified_readable_at) : "—"),
+      metric("备份新鲜度", data.backup_stage + (data.backup_age_days === null ? "" : "（" + data.backup_age_days + " 天前）")),
+      metric("冻结阈值", data.freeze_after_days + " 天")
+    );
+    data.disks.forEach(function (disk) {
+      var text = disk.free_pct === null ? "不可读" : (disk.free_pct + "% · " + Math.round((disk.free_bytes || 0) / (1024 * 1024 * 1024) * 10) / 10 + " GB");
+      metrics.appendChild(metric("磁盘余量 " + disk.path, text));
+    });
+    metrics.appendChild(metric("完整性自检", data.integrity_ok === null ? "—" : (data.integrity_ok ? "通过" : "失败")));
+    metrics.appendChild(metric("接单开关", (data.runtime_flags.accept_new_orders === "1" ? "开启" : "关闭") +
+      " · 冻结重发 " + (data.runtime_flags.freeze_resend === "1" ? "开" : "关")));
+
+    var alerts = el("div", { class: "card" },
+      el("div", { class: "row", style: "margin-bottom:8px" },
+        el("h2", { text: "最近告警" }),
+        el("span", { class: "badge", text: String(data.alerts.length) })
+      )
+    );
+    if (!data.alerts.length) {
+      alerts.appendChild(el("div", { class: "empty", text: "无告警" }));
+    } else {
+      data.alerts.forEach(function (alert) {
+        alerts.appendChild(el("div", { class: "alert" + (alert.severity === "block" ? " block" : "") },
+          el("strong", { text: alert.code + " " }),
+          el("span", { class: "muted small", text: alert.detail || "" })
+        ));
+      });
+    }
+
+    var runs = el("div", { class: "card" }, el("h2", { text: "最近备份记录" }));
+    if (!data.recent_backup_runs.length) {
+      runs.appendChild(el("div", { class: "empty", text: "还没有备份记录" }));
+    } else {
+      var head = el("tr", null, ["#", "类型", "开始", "结束", "状态", "回读校验", "产物"].map(function (text) {
+        return el("th", { text: text });
+      }));
+      var body = el("tbody");
+      data.recent_backup_runs.forEach(function (run) {
+        body.appendChild(el("tr", null,
+          el("td", { text: String(run.id) }),
+          el("td", { text: run.kind }),
+          el("td", { text: fmtTime(run.started_at) }),
+          el("td", { text: fmtTime(run.finished_at) }),
+          el("td", { text: run.status }),
+          el("td", { text: run.verify_ok === 1 ? "通过" : (run.verify_ok === 0 ? "失败" : "—") }),
+          el("td", { text: run.artifact_rel_path || "—" })
+        ));
+      });
+      runs.appendChild(el("table", null, el("thead", null, head), body));
+    }
+
+    view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
+      el("h2", { text: "备份健康" }),
+      el("span", { class: "muted small", text: "数据来自 health_snapshot / backup_run，磁盘余量为实时读取" })
+    ));
+    view.appendChild(metrics);
+    view.appendChild(alerts);
+    view.appendChild(runs);
+  }
+
+  function renderAudit(data) {
+    var view = $("#view");
+    view.innerHTML = "";
+    var input = el("input", { id: "auditTask", type: "text", placeholder: "task_id（可留空）", value: filters.audit.taskId });
+    var select = el("select", { id: "auditAction" }, el("option", { value: "", text: "全部事件类型" }));
+    (data.actions || []).forEach(function (item) {
+      select.appendChild(el("option", { value: item.action, text: item.action + "（" + item.count + "）" }));
+    });
+    select.value = filters.audit.action;
+    var since = el("input", { id: "auditSince", type: "datetime-local", value: filters.audit.since });
+    var until = el("input", { id: "auditUntil", type: "datetime-local", value: filters.audit.until });
+    var limit = el("input", { id: "auditLimit", type: "number", min: "1", max: "500", value: filters.audit.limit, style: "width:90px" });
+    var form = el("form", { class: "row", style: "margin-bottom:10px" },
+      input, select, since, until, limit,
+      el("button", { type: "submit", text: "查询" }),
+      el("span", { class: "muted small", text: "共 " + data.total + " 条，显示 " + data.items.length + " 条" })
+    );
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      filters.audit = {
+        taskId: input.value.trim(),
+        action: select.value,
+        since: since.value,
+        until: until.value,
+        limit: limit.value || "100"
+      };
+      loadAudit();
+    });
+
+    var table;
+    if (!data.items.length) {
+      table = el("div", { class: "empty", text: "没有匹配的审计事件" });
+    } else {
+      var head = el("tr", null, ["时间", "事件", "结果", "操作者", "任务", "错误码"].map(function (text) {
+        return el("th", { text: text });
+      }));
+      var body = el("tbody");
+      data.items.forEach(function (item) {
+        var detail = el("pre", { class: "detail hidden", text: item.detail ? JSON.stringify(item.detail, null, 2) : "（无详情）" });
+        var row = el("tr", { class: "clickable" },
+          el("td", { text: fmtTime(item.at) }),
+          el("td", { text: item.action }),
+          el("td", null, el("span", { class: "badge " + (item.outcome === "ok" ? "ok" : "bad"), text: item.outcome })),
+          el("td", { text: item.actor }),
+          el("td", { text: item.task_id || "—" }),
+          el("td", { text: item.error_code || "—" })
+        );
+        var detailRow = el("tr", { class: "hidden" }, el("td", { colspan: "6" }, detail));
+        row.addEventListener("click", function () {
+          detailRow.classList.toggle("hidden");
+          detail.classList.toggle("hidden");
+        });
+        body.appendChild(row);
+        body.appendChild(detailRow);
+      });
+      table = el("table", null, el("thead", null, head), body);
+    }
+
+    view.appendChild(el("div", { class: "card" },
+      el("div", { class: "row", style: "margin-bottom:10px" },
+        el("h2", { text: "审计查询" }),
+        el("span", { class: "muted small", text: "按 task_id / 时间 / 事件类型查（不写对话正文）" })
+      ),
+      form,
+      table
+    ));
+  }
+
+  // --- 数据加载 -------------------------------------------------------------
+
+  function loadBoard() { return api("/api/board").then(renderBoard); }
+  function loadTodo() { return api("/api/todo").then(renderTodo); }
+  function loadHealth() { return api("/api/health").then(renderHealth); }
+
+  function loadLedger() {
+    var params = new URLSearchParams();
+    var current = filters.ledger;
+    if (current.state) params.set("state", current.state);
+    if (current.since) params.set("since", new Date(current.since).toISOString());
+    if (current.until) params.set("until", new Date(current.until).toISOString());
+    params.set("limit", current.limit || "50");
+    return api("/api/tasks?" + params.toString()).then(renderLedger);
+  }
+
+  function loadAudit() {
+    var params = new URLSearchParams();
+    var current = filters.audit;
+    if (current.taskId) params.set("task_id", current.taskId);
+    if (current.action) params.set("action", current.action);
+    if (current.since) params.set("since", new Date(current.since).toISOString());
+    if (current.until) params.set("until", new Date(current.until).toISOString());
+    params.set("limit", current.limit || "100");
+    var actionsPromise = api("/api/audit/actions").catch(function () { return { items: [] }; });
+    return Promise.all([api("/api/audit?" + params.toString()), actionsPromise]).then(function (results) {
+      results[0].actions = results[1].items;
+      renderAudit(results[0]);
+    });
+  }
+
+  function loadTab() {
+    showNotice("");
+    if (tab === "board") return loadBoard().catch(showError);
+    if (tab === "todo") return loadTodo().catch(showError);
+    if (tab === "ledger") return loadLedger().catch(showError);
+    if (tab === "health") return loadHealth().catch(showError);
+    if (tab === "audit") return loadAudit().catch(showError);
+    return Promise.resolve();
+  }
+
+  function showError(error) {
+    if (error && error.message === "未认证") return;
+    showNotice("加载失败：" + (error && error.message ? error.message : error), true);
+  }
+
+  // --- 任务详情 -------------------------------------------------------------
+
+  function showTask(taskId) {
+    api("/api/tasks/" + encodeURIComponent(taskId)).then(function (data) {
+      var task = data.task;
+      var lines = [];
+      lines.push("任务：" + task.task_id);
+      lines.push("状态：" + task.state + "（停留 " + duration(task.age_seconds) + "）");
+      lines.push("购方：" + task.buyer_name + "（" + task.buyer_tax_no + "）");
+      lines.push("销方：" + (task.seller_name || "—") + (task.org_id ? "（" + task.org_id + "）" : ""));
+      lines.push("金额：" + task.amount_display + "　票种：" + task.invoice_type);
+      lines.push("存档：" + task.archive_state + "　发票号：" + (task.invoice_no || "—"));
+      lines.push("迁移：");
+      data.transitions.forEach(function (item) {
+        lines.push("  " + item.seq + ". " + (item.from_state || "—") + " → " + item.to_state + "（" + item.event + " / " + item.by + " / " + item.at + "）");
+      });
+      if (data.archive_objects.length) {
+        lines.push("产物：");
+        data.archive_objects.forEach(function (obj) {
+          lines.push("  " + obj.kind + " " + obj.rel_path + " " + obj.archive_state);
+        });
+      }
+      window.alert(lines.join("\\n"));
+    }).catch(showError);
+  }
+
+  // --- 动作 -----------------------------------------------------------------
+
+  function resend(taskId) {
+    if (!window.confirm("把这条任务的 PDF 重新排入待发送队列？")) return;
+    post("/api/actions/resend_pdf", { task_id: taskId }).then(function (data) {
+      showNotice("已排入重发队列（" + data.result.payload_ref + "），由业务进程投递。");
+    }).catch(showError);
+  }
+
+  function shortLink(taskId) {
+    post("/api/actions/regenerate_short_link", { task_id: taskId, kind: "pdf" }).then(function (data) {
+      var url = data.result.url;
+      showNotice("已生成短链（本机可用，7 天有效）：" + url);
+      window.prompt("短链（复制）：", url);
+    }).catch(showError);
+  }
+
+  function openReconcile(taskId) {
+    pendingTaskId = taskId;
+    $("#reconcileTask").textContent = "任务 " + taskId;
+    $("#reconcileEvidence").value = "";
+    $("#reconcileDialog").showModal();
+  }
+
+  function openBackfill(taskId) {
+    pendingTaskId = taskId;
+    $("#backfillTask").textContent = "任务 " + taskId;
+    ["#backfillPdf", "#backfillOfd", "#backfillXml"].forEach(function (sel) { $(sel).value = ""; });
+    $("#backfillDialog").showModal();
+  }
+
+  function fileToBase64(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var text = String(reader.result);
+        resolve(text.slice(text.indexOf(",") + 1));
+      };
+      reader.onerror = function () { reject(new Error("读取文件失败")); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function bindActions() {
+    $("#reconcileSubmit").addEventListener("click", function () {
+      var evidence = $("#reconcileEvidence").value.trim();
+      if (!evidence) { window.alert("对账依据必填"); return; }
+      post("/api/actions/reconcile_unknown", {
+        task_id: pendingTaskId,
+        conclusion: $("#reconcileConclusion").value,
+        evidence: evidence
+      }).then(function (data) {
+        $("#reconcileDialog").close();
+        showNotice("已落定：" + data.result.state);
+        loadTab();
+      }).catch(showError);
+    });
+
+    $("#backfillSubmit").addEventListener("click", function () {
+      var pdf = $("#backfillPdf").files[0];
+      if (!pdf) { window.alert("PDF 必选"); return; }
+      var jobs = [fileToBase64(pdf).then(function (text) { return ["pdf", text]; })];
+      var ofd = $("#backfillOfd").files[0];
+      if (ofd) jobs.push(fileToBase64(ofd).then(function (text) { return ["ofd", text]; }));
+      var xml = $("#backfillXml").files[0];
+      if (xml) jobs.push(fileToBase64(xml).then(function (text) { return ["xml", text]; }));
+      Promise.all(jobs).then(function (entries) {
+        var artifacts = {};
+        entries.forEach(function (entry) { artifacts[entry[0]] = entry[1]; });
+        return post("/api/actions/backfill", { task_id: pendingTaskId, artifacts: artifacts });
+      }).then(function (data) {
+        $("#backfillDialog").close();
+        showNotice("补录完成：" + data.result.archive_state);
+        loadTab();
+      }).catch(showError);
+    });
+
+    document.querySelectorAll("#tabs button").forEach(function (button) {
+      button.addEventListener("click", function () {
+        document.querySelectorAll("#tabs button").forEach(function (other) { other.classList.remove("active"); });
+        button.classList.add("active");
+        tab = button.getAttribute("data-tab");
+        loadTab();
+      });
+    });
+
+    $("#refresh").addEventListener("click", function () { loadTab(); });
+    $("#logout").addEventListener("click", function () {
+      api("/api/logout").then(function () { showLogin(); }).catch(function () { showLogin(); });
+    });
+
+    $("#loginForm").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var token = $("#token").value;
+      if (!token) return;
+      $("#loginMsg").textContent = "";
+      post("/api/session", { token: token }).then(function () {
+        $("#token").value = "";
+        enterApp();
+      }).catch(function (error) {
+        $("#loginMsg").textContent = error.message || "登录失败";
+      });
+    });
+  }
+
+  // --- 登录状态 -------------------------------------------------------------
+
+  function showLogin() {
+    loginState.authenticated = false;
+    $("#login").classList.remove("hidden");
+    $("#app").classList.add("hidden");
+    $("#logout").classList.add("hidden");
+    $("#who").textContent = "";
+    clearInterval(window.__consoleTimer);
+    clearInterval(window.__tickTimer);
+  }
+
+  function enterApp() {
+    loginState.authenticated = true;
+    $("#login").classList.add("hidden");
+    $("#app").classList.remove("hidden");
+    $("#logout").classList.remove("hidden");
+    $("#who").textContent = "本机看板 · 只读 + 四个白名单动作";
+    return api("/api/meta").then(function (data) {
+      meta = data;
+      tab = "board";
+      document.querySelectorAll("#tabs button").forEach(function (button) {
+        button.classList.toggle("active", button.getAttribute("data-tab") === "board");
+      });
+      loadTab();
+      clearInterval(window.__consoleTimer);
+      clearInterval(window.__tickTimer);
+      window.__consoleTimer = setInterval(function () { loadTab(); }, 15000);
+      window.__tickTimer = setInterval(tick, 1000);
+    }).catch(showError);
+  }
+
+  bindActions();
+  tick();
+  api("/api/session").then(function (data) {
+    if (data.authenticated) enterApp(); else showLogin();
+  }).catch(function () { showLogin(); });
+})();
+</script>
+</body>
+</html>
+"""

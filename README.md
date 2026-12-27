@@ -15,6 +15,8 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S2 意图与槽位：[docs/S2-意图与槽位.md](docs/S2-意图与槽位.md)
 - S3 存档与备份：[docs/S3-存档与备份.md](docs/S3-存档与备份.md)
 - S4 真只读工具：[docs/S4-真只读工具.md](docs/S4-真只读工具.md)
+- S6 开票主体管理 CLI：[docs/S6-开票主体管理.md](docs/S6-开票主体管理.md)
+- S6 本机看板（路线图 §2.10）：[docs/S6-本机看板.md](docs/S6-本机看板.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
@@ -24,13 +26,17 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 228 passed
+python -m pytest -q tests                            # 264 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
 python -m app.cli health --config var/dev.config.json --key-file var/dev.config.key
 python -m app.cli lemon-health --config var/dev.config.json --key-file var/dev.config.key
 python scripts/s3_selftest.py                         # S3 自检（合成数据，独立目录）
+
+# 本机看板（独立进程，只绑 127.0.0.1；启动时会打印一次性口令）
+python -m app.cli serve-console --config var/dev.config.json --key-file var/dev.config.key
+# 浏览器打开 http://127.0.0.1:8720/ 并粘贴口令
 ```
 
 S4 的只读工具默认是 stub（`lemon.mode=stub`）。切真实现、只跑到草稿不提交的完整步骤见
@@ -68,10 +74,12 @@ python -m app.cli serve-wecom --config var/dev.config.json --key-file var/dev.co
 
 ## 骨架没做什么
 
-真实柠檬云开票（draft/confirm）、恢复/迁移工具、登录与验证码旁路、本机看板——
+真实柠檬云开票（draft/confirm）、恢复/迁移工具、登录与验证码旁路——
 S4 只接入了三个只读工具（查客户/查税号/试算），草稿与真提交仍在 `LemonStub`，真提交默认禁用；
 其余按 [docs/骨架方案-v1.md](docs/骨架方案-v1.md) §6 的 S5–S6 分阶段接入，每阶段都有回退开关。
 S3 的恢复后对账只留入口（`app/ops/restore.py`，调用即报未实现）。
+本机看板已按 §2.10 落地（[docs/S6-本机看板.md](docs/S6-本机看板.md)），
+但"重发 PDF"只入 `pending_notify` 队列，投递 worker 仍属后续阶段。
 
 ## 目录速览
 
@@ -84,6 +92,7 @@ app/orchestrator M2 编排骨架
 app/archive    S3 存档：按年布局、task_id 命名、archive_state 单向
 app/backup     S3 备份：增量/全量、AES-256-GCM、写后回读校验
 app/adapters   M3 适配层：只读工具 stub / 真柠檬云 CLI（按 lemon.mode 切换）
+app/console    本机看板：回环 HTTP、口令换 cookie、只读查询 + 四个白名单动作
 app/ops        启动闸门、健康快照、恢复对账入口（桩）
 scripts/       本机自检脚本（合成数据）
 contracts/     五份契约 + validator（唯一真值，骨架只读）
