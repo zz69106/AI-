@@ -1,0 +1,137 @@
+{
+  "schema_version": "config/1",
+  "tenant_id": "tenant-demo",
+  "agency": {
+    "name": "示例代理记账机构",
+    "contact": "ops@example.local"
+  },
+  "wecom": {
+    "corpid": "ww-demo-corp",
+    "agent_id": "1000002",
+    "secret_ref": "wecom.secret",
+    "ws_endpoint": "wss://qyapi.example.local/aibot"
+  },
+  "model": {
+    "provider": "deepseek",
+    "endpoint": "https://api.example.local/v1",
+    "model_name": "deepseek-chat",
+    "api_key_ref": "model.api_key",
+    "timeout_ms": 30000,
+    "max_rounds": 6,
+    "redact_policy": {
+      "tax_no": true,
+      "buyer_name": true,
+      "placeholder_map_ref": "redact.placeholder_map"
+    }
+  },
+  "invoice": {
+    "default_type": "数电普票",
+    "tax_rate_policy": {
+      "服务费": "0.06"
+    },
+    "max_amount_per_invoice": 5000000,
+    "daily_limit": 50000000,
+    "require_quote": true,
+    "confirm_mode": "always",
+    "authorized_confirmer_ids": ["zhangsan", "lisi"]
+  },
+  "storage": {
+    "mode": "K1",
+    "local_runtime": {
+      "path": "../var/runtime.db",
+      "mode": "read_write",
+      "integrity_check_cron": "daily",
+      "wal": true
+    },
+    "local_archive": {
+      "path": "../var/archive",
+      "layout": "by_year",
+      "pdfa": true,
+      "store_ofd": true,
+      "store_xml": true,
+      "immutable_append": true
+    },
+    "backup": {
+      "enabled": true,
+      "daily_incremental_at": "02:00",
+      "weekly_full_at": "SUN 03:00",
+      "target_ref": "backup.offline_media",
+      "encrypt": "aes-256-gcm",
+      "key_ref": "backup.key",
+      "retention_full_weeks": 8,
+      "offline_copy": true,
+      "media_count": 2,
+      "media_rotate": "weekly",
+      "verify_after_write": true,
+      "freeze_after_days": 14,
+      "resume_on_success": true,
+      "key_custody": {
+        "copies": 2,
+        "holder": ["机构负责人", "备份责任人"],
+        "location": "机构保险柜",
+        "handover_doc_ref": "handover-001"
+      }
+    },
+    "capacity": {
+      "disk_min_free_pct": 10,
+      "disk_warn_pct": 20,
+      "archive_compress_after_years": 1,
+      "doc_retention_years": 10,
+      "archive_retention_years": 30,
+      "emergency_release": true
+    }
+  },
+  "auth": {
+    "cdp_port": 9222,
+    "chrome_path": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "ticket": {
+      "receiver_endpoint": "http://127.0.0.1:8001/ticket",
+      "hmac_key_ref": "auth.ticket.hmac",
+      "ip_allowlist": ["127.0.0.1"],
+      "access_log": {
+        "uri": false,
+        "query": false,
+        "body": false
+      }
+    },
+    "sms_device": {
+      "model": "Air724UG",
+      "endpoint": "serial://COM3"
+    }
+  },
+  "ops": {
+    "alert": {
+      "disk_warn_pct": 20,
+      "disk_block_pct": 10,
+      "channel": "wecom_robot",
+      "webhook_ref": "ops.alert.webhook",
+      "daily_digest_at": "09:30",
+      "on_events": [
+        "BACKUP_FAIL",
+        "DISK_BLOCK",
+        "INTEGRITY_FAIL",
+        "RESTORE_STARTED",
+        "FREEZE_ACTIVE",
+        "ALERT_SEND_FAIL"
+      ]
+    },
+    "telemetry": {
+      "enabled": false,
+      "allowed_fields": ["error_code"]
+    }
+  },
+  "security": {
+    "secret_rotation_days": 90,
+    "config_signature": {
+      "required": true,
+      "algo": "hmac-sha256",
+      "key_ref": "security.config_signing_key",
+      "signed_at": "2026-12-27T00:00:00+00:00"
+    },
+    "config_approval": {
+      "channel": "local_approval",
+      "approver_ids": ["zhangsan"],
+      "log_ref": "config-change-log"
+    }
+  }
+}
