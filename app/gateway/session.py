@@ -537,10 +537,11 @@ class SessionGateway:
     # --- 内部 ---------------------------------------------------------------
 
     def _remember_last_message(self, event: Mapping[str, Any], now: str) -> None:
-        """更新「最近消息」缓存：失败不影响主链路，但没有会话键的消息无法归属。
+        """更新「最近消息」缓存；没有会话键的消息无法归属，直接跳过。
 
         注意：这里**不写审计、不做业务判断**。正文由仓储层先打码再截断，
         每会话只保留最新一条；事件（enter_chat 等）同样适用。
+        写失败不静默吞掉：缓存与主链路共用同一个运行库，掩盖库故障更危险。
         """
         chat_type = str(event.get("chat_type") or "")
         if chat_type not in ("group", "single") or not event_session_key(event):
