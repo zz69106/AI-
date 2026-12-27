@@ -196,6 +196,7 @@ PAGE_HTML = """<!doctype html>
   <div class="dlg-body">
     <h2>会话绑定</h2>
     <p class="muted small" id="bindingTarget"></p>
+    <p class="muted small" id="bindingTargetId"></p>
     <p class="notice" id="bindingNote"></p>
     <div class="field">
       <label>可用的开票主体（可多选；取消勾选并保存即解除）</label>
@@ -228,6 +229,23 @@ PAGE_HTML = """<!doctype html>
   </div>
 </dialog>
 
+<dialog id="aliasDialog">
+  <div class="dlg-body">
+    <h2>会话别名</h2>
+    <p class="muted small" id="aliasTarget"></p>
+    <div class="field">
+      <label for="aliasInput">显示名（只存本机看板库，不改企微群名）</label>
+      <input id="aliasInput" type="text" maxlength="60" placeholder="例：杭州甲公司开票群">
+    </div>
+    <p class="muted small" id="aliasHint"></p>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" id="aliasReset" class="ghost dark">恢复默认</button>
+    <button type="button" id="aliasCancel" class="ghost dark">取消</button>
+    <button type="button" id="aliasSave">保存别名</button>
+  </div>
+</dialog>
+
 <script>
 (function () {
   "use strict";
@@ -239,6 +257,7 @@ PAGE_HTML = """<!doctype html>
   var pendingTaskId = null;
   var bindingsData = null;
   var bindingContext = null;
+  var aliasContext = null;
   var filters = {
     ledger: { state: "", since: "", until: "", limit: "50" },
     audit: { taskId: "", action: "", since: "", until: "", limit: "100" }
@@ -477,14 +496,14 @@ PAGE_HTML = """<!doctype html>
     view.innerHTML = "";
     view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
       el("h2", { text: "会话绑定" }),
-      el("span", { class: "muted small", text: "按最近活跃倒序；数据来自入站台账" })
+      el("span", { class: "muted small", text: "按最近活跃倒序；会话名优先显示别名，没有别名显示「未命名群 / 单聊 · 尾号」，小字是完整 chat_id / user_id 供排查" })
     ));
     view.appendChild(el("div", { class: "notice", text: data.note }));
     if (!data.sessions.length) {
       view.appendChild(el("div", { class: "empty", text: "系统还没有见过任何会话；等群里或单聊有人说话后再来看。" }));
       return;
     }
-    var head = el("tr", null, ["会话", "类型", "最近活跃", "当前绑定的主体", "操作"].map(function (text) {
+    var head = el("tr", null, ["会话（显示名 / 完整 ID）", "类型", "最近活跃", "当前绑定的主体", "操作"].map(function (text) {
       return el("th", { text: text });
     }));
     var body = el("tbody");
@@ -494,12 +513,26 @@ PAGE_HTML = """<!doctype html>
         if (event) event.stopPropagation();
         openBindingDialog(session);
       };
+      var rename = function (event) {
+        if (event) event.stopPropagation();
+        openAliasDialog(session);
+      };
+      var nameCell = el("td", null,
+        el("div", { class: "row", style: "gap:6px" },
+          el("span", { text: session.name }),
+          session.name_source === "alias" ? el("span", { class: "badge ok", text: "别名" }) : null
+        ),
+        el("div", { class: "muted small", text: (session.chat_type === "group" ? "chat_id " : "user_id ") + session.display_id })
+      );
       var row = el("tr", { class: "clickable" },
-        el("td", { text: session.name }),
+        nameCell,
         el("td", null, el("span", { class: "badge", text: session.chat_type === "group" ? "群" : "单聊" })),
         el("td", { text: fmtTime(session.last_active_at) }),
         el("td", null, el("span", { class: badgeClass, text: session.bound_label })),
-        el("td", null, el("button", { class: "link", text: "管理", onclick: open }))
+        el("td", null,
+          el("button", { class: "link", text: "改名", onclick: rename }),
+          el("button", { class: "link", text: "管理", onclick: open })
+        )
       );
       row.addEventListener("click", open);
       body.appendChild(row);
@@ -507,18 +540,59 @@ PAGE_HTML = """<!doctype html>
     view.appendChild(el("table", null, el("thead", null, head), body));
   }
 
-  function bindingPayload(extra) {
-    var payload = { chat_type: bindingContext.chat_type };
-    if (bindingContext.chat_type === "group") payload.chat_id = bindingContext.chat_id;
-    else payload.user_id = bindingContext.user_id;
+  function targetPayload(context, extra) {
+    var payload = { chat_type: context.chat_type };
+    if (context.chat_type === "group") payload.chat_id = context.chat_id;
+    else payload.user_id = context.user_id;
     Object.keys(extra || {}).forEach(function (key) { payload[key] = extra[key]; });
     return payload;
+  }
+
+  function bindingPayload(extra) {
+    return targetPayload(bindingContext, extra);
+  }
+
+  function openAliasDialog(session) {
+    aliasContext = session;
+    $("#aliasTarget").textContent =
+      (session.chat_type === "group" ? "群：" : "单聊：") + session.name +
+      "（" + (session.chat_type === "group" ? "chat_id " : "user_id ") + session.display_id + "）";
+    $("#aliasInput").value = session.alias || "";
+    $("#aliasHint").textContent = session.name_source === "alias"
+      ? "当前显示的是别名。别名只存本机看板库，不改企微群名；可以改名或恢复默认。"
+      : "还没有别名：当前显示「" + session.name + "」。别名只存本机看板库，不改企微群名。";
+    $("#aliasDialog").showModal();
+  }
+
+  function saveAlias() {
+    if (!aliasContext) return;
+    var alias = ($("#aliasInput").value || "").trim();
+    if (!alias) {
+      window.alert("别名不能为空；要恢复默认展示请点「恢复默认」。");
+      return;
+    }
+    post("/api/chat-bindings/alias", targetPayload(aliasContext, { alias: alias })).then(function () {
+      $("#aliasDialog").close();
+      showNotice("已保存会话别名，列表已更新。");
+      return loadBindings();
+    }).catch(showError);
+  }
+
+  function resetAlias() {
+    if (!aliasContext) return;
+    post("/api/chat-bindings/alias-clear", targetPayload(aliasContext, {})).then(function () {
+      $("#aliasDialog").close();
+      showNotice("已恢复默认展示（未命名群 / 单聊 · 尾号）。");
+      return loadBindings();
+    }).catch(showError);
   }
 
   function openBindingDialog(session) {
     bindingContext = session;
     $("#bindingTarget").textContent =
       (session.chat_type === "group" ? "群：" : "单聊：") + session.name;
+    $("#bindingTargetId").textContent =
+      (session.chat_type === "group" ? "chat_id " : "user_id ") + session.display_id;
     $("#bindingNote").textContent = bindingsData ? bindingsData.note : "";
     var selected = {};
     (session.bindings || []).forEach(function (item) { selected[item.org_id] = true; });
@@ -960,6 +1034,9 @@ PAGE_HTML = """<!doctype html>
     $("#bindingScopeAll").addEventListener("click", openScopeAll);
     $("#scopeAllCancel").addEventListener("click", function () { $("#scopeAllDialog").close(); });
     $("#scopeAllSubmit").addEventListener("click", submitScopeAll);
+    $("#aliasSave").addEventListener("click", saveAlias);
+    $("#aliasReset").addEventListener("click", resetAlias);
+    $("#aliasCancel").addEventListener("click", function () { $("#aliasDialog").close(); });
 
     document.querySelectorAll("#tabs button").forEach(function (button) {
       button.addEventListener("click", function () {

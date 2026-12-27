@@ -24,6 +24,7 @@ from app.domain.states import ALL_STATES
 from app.errors import AppError
 from app.orchestrator.money import yuan
 from app.orchestrator.pipeline import mask_name
+from app.storage.repo_alias import ChatAliasRepo
 from app.storage.repo_health import HealthRepo
 
 # 看板必须显式包含的四类（即使为 0 也要出现在响应里）
@@ -91,6 +92,46 @@ def _loads(raw: Any) -> Any:
         return None
 
 
+def session_tail(identifier: str, width: int = 6) -> str:
+    """会话标识的后 ``width`` 位（chat_id / user_id 都可能很长，只用于辨认）。"""
+    text = str(identifier or "").strip()
+    return text[-width:] if text else ""
+
+
+def session_label(
+    chat_type: str,
+    *,
+    alias: str | None = None,
+    chat_name: str | None = None,
+    user_name: str | None = None,
+    session_key: str = "",
+) -> dict[str, str]:
+    """看板会话显示名：**别名 > 名称 > 未命名 · 尾号**。
+
+    真机回调没有群名/成员名（见 docs/S9-会话识别与别名.md），所以 ``chat_name`` /
+    ``user_name`` 通常为空，最终落到「未命名群 / 单聊 · 尾号 XXXXXX」；
+    小字完整 ID 由前端展示，服务端只负责给出可读名字。
+    """
+    alias_text = str(alias or "").strip()
+    if alias_text:
+        return {"name": alias_text, "name_source": "alias"}
+    if chat_type == "group":
+        label = str(chat_name or "").strip()
+        if label:
+            return {"name": label, "name_source": "chat_name"}
+        return {
+            "name": f"未命名群 · 尾号 {session_tail(session_key) or '——'}",
+            "name_source": "fallback",
+        }
+    label = str(user_name or "").strip()
+    if label:
+        return {"name": label, "name_source": "user_name"}
+    return {
+        "name": f"未命名单聊 · 尾号 {session_tail(session_key) or '——'}",
+        "name_source": "fallback",
+    }
+
+
 def _parse_bound(value: str, *, end: bool) -> str:
     """``since`` / ``until`` 参数：支持 ``YYYY-MM-DD`` 与带时区 ISO-8601。"""
     text = str(value or "").strip()
@@ -132,6 +173,7 @@ class ConsoleReader:
         self.settings = settings
         self.clock = clock
         self.health = HealthRepo()
+        self.aliases = ChatAliasRepo()
 
     # --- 连接 ---------------------------------------------------------------
 
@@ -202,7 +244,7 @@ class ConsoleReader:
                     WITH seen AS (
                         SELECT chat_type,
                                CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END AS session_key,
-                               chat_id, user_id, chat_name, user_name, received_at,
+                               chat_id, user_id, received_at,
                                ROW_NUMBER() OVER (
                                    PARTITION BY chat_type,
                                                 CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END
@@ -210,13 +252,30 @@ class ConsoleReader:
                                ) AS rn
                           FROM msg_ledger
                     )
-                    SELECT chat_type, session_key, chat_id, user_id, chat_name, user_name, received_at
-                      FROM seen
-                     WHERE rn = 1 AND session_key <> ''
-                     ORDER BY received_at DESC, session_key
+                    SELECT s.chat_type, s.session_key, s.chat_id, s.user_id, s.received_at,
+                           (SELECT m.chat_name FROM msg_ledger m
+                             WHERE m.chat_type = s.chat_type
+                               AND (CASE WHEN m.chat_type = 'group' THEN m.chat_id ELSE m.user_id END)
+                                   = s.session_key
+                               AND m.chat_name IS NOT NULL AND trim(m.chat_name) <> ''
+                             ORDER BY m.received_at DESC, m.event_id DESC
+                             LIMIT 1) AS chat_name,
+                           (SELECT m.user_name FROM msg_ledger m
+                             WHERE m.chat_type = s.chat_type
+                               AND (CASE WHEN m.chat_type = 'group' THEN m.chat_id ELSE m.user_id END)
+                                   = s.session_key
+                               AND m.user_name IS NOT NULL AND trim(m.user_name) <> ''
+                             ORDER BY m.received_at DESC, m.event_id DESC
+                             LIMIT 1) AS user_name
+                      FROM seen s
+                     WHERE s.rn = 1 AND s.session_key <> ''
+                     ORDER BY s.received_at DESC, s.session_key
                     """
                 )
             ]
+            # 名称可能只出现在部分帧里：上面按会话取「最近一次非空名称」，
+            # 而不是只取最近一条消息的 chat_name（会话最后一条恰好没名字时不会把名字抹掉）。
+            aliases = self.aliases.all(conn, self.tenant_id)
             binding_rows = [
                 dict(row)
                 for row in conn.execute(
@@ -256,26 +315,35 @@ class ConsoleReader:
             key = (chat_type, str(row["session_key"]))
             bucket = grouped.get(key) or {"scope": "none", "bindings": []}
             if bucket["scope"] == "all":
-                label = "全绑定（本机构全部生效主体）"
+                bound_label = "全绑定（本机构全部生效主体）"
             elif bucket["bindings"]:
-                label = "、".join(item["seller_name"] for item in bucket["bindings"])
+                bound_label = "、".join(item["seller_name"] for item in bucket["bindings"])
             else:
-                label = "未绑定"
-            if chat_type == "group":
-                name = str(row["chat_name"] or f"群聊 {row['chat_id']}")
-            else:
-                name = str(row["user_name"] or f"单聊 {row['user_id']}")
+                bound_label = "未绑定"
+            alias_text = aliases.get(key)
+            name_label = session_label(
+                chat_type,
+                alias=alias_text,
+                chat_name=row["chat_name"],
+                user_name=row["user_name"],
+                session_key=key[1],
+            )
             items.append(
                 {
                     "chat_type": chat_type,
                     "chat_id": str(row["chat_id"] or ""),
                     "user_id": str(row["user_id"] or ""),
                     "session_key": key[1],
-                    "name": name,
+                    "display_id": key[1],
+                    "name": name_label["name"],
+                    "name_source": name_label["name_source"],
+                    "alias": alias_text or None,
+                    "ledger_chat_name": str(row["chat_name"] or ""),
+                    "ledger_user_name": str(row["user_name"] or ""),
                     "last_active_at": row["received_at"],
                     "scope": bucket["scope"],
                     "bindings": bucket["bindings"],
-                    "bound_label": label,
+                    "bound_label": bound_label,
                 }
             )
 

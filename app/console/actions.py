@@ -35,6 +35,7 @@ from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.orchestrator.pipeline import InvoicePipeline
 from app.storage.db import Database
+from app.storage.repo_alias import ChatAliasRepo, normalize_alias
 from app.storage.repo_archive import ArchiveRepo
 from app.storage.repo_binding import ChatBindingRepo, normalize_target
 from app.storage.repo_health import HealthRepo
@@ -69,6 +70,7 @@ class ConsoleActions:
             ledger = LedgerRepo()
             health = HealthRepo()
             bindings = ChatBindingRepo()
+            aliases = ChatAliasRepo()
             sm = StateMachine(db, tasks, ledger, self.clock)
             archive = ArchiveService(
                 db=db,
@@ -100,6 +102,7 @@ class ConsoleActions:
                 archive=archive,
                 orgs=orgs,
                 bindings=bindings,
+                aliases=aliases,
             )
         finally:
             db.close()
@@ -723,6 +726,113 @@ class ConsoleActions:
                 for row in rows
                 if row["scope"] == "org"
             ],
+        }
+
+    # --- 6. 会话别名（只影响看板展示，不改企微群名）--------------------------
+
+    def chat_alias_set(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        user_id: str | None,
+        alias: str,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """给会话起/改一个本机别名；写入前后值都进审计。"""
+        chat, user = normalize_target(chat_type, chat_id, user_id)
+        name = normalize_alias(alias)
+        tenant_id = self.settings.tenant_id
+        session_key = chat or user
+        target = f"{chat_type}:{session_key}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                before = stack.aliases.get(
+                    tx, tenant_id, chat_type=chat_type, chat_id=chat, user_id=user
+                )
+                stack.aliases.set(
+                    tx,
+                    tenant_id=tenant_id,
+                    chat_type=chat_type,
+                    chat_id=chat,
+                    user_id=user,
+                    alias=name,
+                    actor=actor,
+                    now=now,
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_alias.set",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_alias",
+                    object_id=target,
+                    detail={
+                        "chat_type": chat_type,
+                        "session_key": session_key,
+                        "alias_before": None if before is None else str(before["alias"]),
+                        "alias_after": name,
+                        "ip": ip,
+                    },
+                )
+        return {
+            "chat_type": chat_type,
+            "chat_id": chat,
+            "user_id": user,
+            "alias": name,
+            "alias_before": None if before is None else str(before["alias"]),
+        }
+
+    def chat_alias_clear(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        user_id: str | None,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """清除别名，恢复「未命名群 / 单聊 · 尾号」的默认展示。"""
+        chat, user = normalize_target(chat_type, chat_id, user_id)
+        tenant_id = self.settings.tenant_id
+        session_key = chat or user
+        target = f"{chat_type}:{session_key}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                before = stack.aliases.get(
+                    tx, tenant_id, chat_type=chat_type, chat_id=chat, user_id=user
+                )
+                removed = stack.aliases.clear(
+                    tx, tenant_id=tenant_id, chat_type=chat_type, chat_id=chat, user_id=user
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_alias.clear",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_alias",
+                    object_id=target,
+                    detail={
+                        "chat_type": chat_type,
+                        "session_key": session_key,
+                        "alias_before": None if before is None else str(before["alias"]),
+                        "removed": removed,
+                        "ip": ip,
+                    },
+                )
+        return {
+            "chat_type": chat_type,
+            "chat_id": chat,
+            "user_id": user,
+            "alias": None,
+            "removed": removed,
         }
 
 

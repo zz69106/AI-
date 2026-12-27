@@ -19,6 +19,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S6 本机看板（路线图 §2.10）：[docs/S6-本机看板.md](docs/S6-本机看板.md)
 - S7 群 / 单聊 → 开票主体匹配库：[docs/S7-群与单聊主体绑定.md](docs/S7-群与单聊主体绑定.md)
 - S8 单聊入口放开（T-6 通过后）：[docs/S8-单聊入口.md](docs/S8-单聊入口.md)
+- S9 会话识别与别名（回调没有群名，本机起别名）：[docs/S9-会话识别与别名.md](docs/S9-会话识别与别名.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
@@ -28,7 +29,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 288 passed
+python -m pytest -q tests                            # 307 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
