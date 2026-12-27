@@ -291,7 +291,10 @@ class IntentResolver:
 
         missing: list[str] = []
         customer: Mapping[str, str] | None = None
-        customer_id = str(payload.get("customer_id") or "").strip()
+        # 所有来自模型的字符串槽位都必须先还原占位符，包括 id 类字段：
+        # 模型看到的是 [[TAXNO_n]] / [[BUYER_n]]，而 facts 的键是工具返回的真实值；
+        # customer_id 不还原就永远取不到事实，会被误判成 MODEL_FACT_UNVERIFIED。
+        customer_id = redaction.restore_text(str(payload.get("customer_id") or "")).strip()
         name = redaction.restore_text(str(payload.get("buyer_name") or "")).strip()
         tax_no = redaction.restore_text(str(payload.get("buyer_tax_no") or "")).strip()
         if customer_id:

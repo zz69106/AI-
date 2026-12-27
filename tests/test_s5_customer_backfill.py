@@ -140,6 +140,37 @@ def test_backfill_hits_real_unique_customer_and_creates_task(tmp_path):
         app.close()
 
 
+def test_customer_id_placeholder_is_restored_before_fact_lookup(tmp_path):
+    """真机回归：模型把 customer_id 填成 [[TAXNO_1]]，facts 的键却是真实税号。
+
+    模型只能看到脱敏后的文本，因此会把占位符当 id 回填；facts 来自工具返回的真实值。
+    不还原 customer_id 就取不到事实，正常客户会被误判成 MODEL_FACT_UNVERIFIED。
+    """
+    tools, queries = fixture_tools(tmp_path, {REAL_TAX_NO: "search_enterprise_unique.json"})
+    model = ScriptedModel(
+        [
+            response(tool_calls=(tool_call("search_customer", {"query": "[[TAXNO_1]]"}),)),
+            final_json(action="create_invoice", customer_id="[[TAXNO_1]]", **AMOUNT_SLOTS),
+        ]
+    )
+    app = _app(tmp_path, model, tools)
+    try:
+        result = app.gateway.ingest(
+            frame(f"给{REAL_TAX_NO}开一张 1000 元的数电普票", msgid="s5-customer-id-placeholder")
+        )
+
+        assert result.accepted is True, result
+        task = _task(app, result.task_id)
+        assert task["state"] == "NEED_ORG"
+        assert task["buyer_name"] == REAL_NAME
+        assert task["buyer_tax_no"] == REAL_TAX_NO
+        assert task["amount_with_tax"] == 100000
+        # 工具参数也还原过：模型传占位符，到工具层是真实税号
+        assert queries == [REAL_TAX_NO]
+    finally:
+        app.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. 没查客户且名字不存在：补查零命中 → 明确说"未查询到该企业信息"
 # ---------------------------------------------------------------------------
