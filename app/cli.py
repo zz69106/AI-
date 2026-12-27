@@ -23,6 +23,7 @@ from app.errors import AppError
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_reply import AibotReplySink
 from app.main import App, boot, describe
+from app.ops.restore import reconcile_after_restore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = REPO_ROOT / "config" / "config.example.json"
@@ -266,7 +267,78 @@ def cmd_show_task(args: argparse.Namespace) -> int:
         with app.db.transaction() as tx:
             transitions = app.tasks.transitions(tx, args.task_id)
             audits = app.ledger.audit_trail(tx, args.task_id)
-        _print_json({"task": task, "transitions": transitions, "audit": audits})
+            objects = app.archive_repo.objects(tx, args.task_id)
+        _print_json(
+            {"task": task, "transitions": transitions, "audit": audits, "archive_objects": objects}
+        )
+        return 0
+    finally:
+        app.close()
+
+
+def _read_artifact(path: str | None) -> bytes | None:
+    if not path:
+        return None
+    return Path(path).read_bytes()
+
+
+def cmd_archive_task(args: argparse.Namespace) -> int:
+    """把已经开票成功（SUCCEEDED）任务的产物落到本机归档目录。"""
+    app = _open_app(args)
+    try:
+        artifacts = {
+            kind: data
+            for kind, data in (
+                ("pdf", _read_artifact(args.pdf)),
+                ("ofd", _read_artifact(args.ofd)),
+                ("xml", _read_artifact(args.xml)),
+            )
+            if data is not None
+        }
+        if not artifacts:
+            print("失败：至少给一个 --pdf / --ofd / --xml", file=sys.stderr)
+            return 2
+        result = app.pipeline.archive_artifacts(args.task_id, artifacts, by=args.by)
+        _print_json(
+            {
+                "task_id": result.task_id,
+                "archive_state": result.archive_state,
+                "root": str(result.root),
+                "objects": [dict(item) for item in result.objects],
+            }
+        )
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """跑一次备份（daily → 增量；full → 周全量），并回显校验结果与健康快照。"""
+    app = _open_app(args)
+    try:
+        kind = "daily_incremental" if args.kind == "daily" else "weekly_full"
+        if args.target_dir:
+            app.backup.use_target_dir(args.target_dir)      # 仅本机验证用
+        result = app.backup.run(kind)
+        with app.db.transaction() as tx:
+            snapshot = app.health.latest_snapshot(tx)
+        _print_json({"backup": result.as_dict(), "health_snapshot": snapshot})
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_reconcile_after_restore(args: argparse.Namespace) -> int:
+    """恢复后对账入口（S3 桩）：明确报未实现，不假装对过账。"""
+    app = _open_app(args)
+    try:
+        payload = reconcile_after_restore(
+            db=app.db,
+            health=app.health,
+            clock=app.clock,
+            task_ids=args.task_id or None,
+        )
+        _print_json(payload)
         return 0
     finally:
         app.close()
@@ -311,11 +383,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_demo)
 
-    p = sub.add_parser("show-task", help="查看任务、迁移与审计")
+    p = sub.add_parser("show-task", help="查看任务、迁移、审计与存档索引")
     p.add_argument("--config", required=True)
     p.add_argument("--key-file")
     p.add_argument("--task-id", required=True)
     p.set_defaults(func=cmd_show_task)
+
+    p = sub.add_parser("archive-task", help="把 SUCCEEDED 任务的 PDF/OFD/XML 落到本地归档目录")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--pdf")
+    p.add_argument("--ofd")
+    p.add_argument("--xml")
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.add_argument("--allow-env-secrets", action="store_true")
+    p.set_defaults(func=cmd_archive_task)
+
+    p = sub.add_parser("backup", help="跑一次备份：daily=每日增量 / full=每周全量")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--kind", choices=("daily", "full"), default="daily")
+    p.add_argument("--target-dir", default=None, help="仅本机验证：临时指定备份介质目录")
+    p.add_argument(
+        "--allow-env-secrets",
+        action="store_true",
+        help="开发态允许用环境变量解析 *_ref（备份密钥/介质；生产不要加）",
+    )
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("reconcile-after-restore", help="恢复后对账入口（S3 桩，未实现）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", action="append", default=None)
+    p.set_defaults(func=cmd_reconcile_after_restore)
 
     p = sub.add_parser("serve-wecom", help="启动企微智能机器人长连接（S1 真入口）")
     p.add_argument("--config", required=True)

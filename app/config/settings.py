@@ -69,12 +69,22 @@ class Settings:
     tax_rate_policy: Mapping[str, str]
     runtime_db_path: Path
     archive_path: Path
+    archive_layout: str
+    archive_store_ofd: bool
+    archive_store_xml: bool
     authorized_confirmer_ids: tuple[str, ...]
     max_amount_per_invoice: int
     daily_limit: int
     confirm_mode: str
     disk_min_free_pct: int
     disk_warn_pct: int
+    backup_enabled: bool
+    backup_target_ref: str
+    backup_key_ref: str
+    backup_verify_after_write: bool
+    backup_retention_full_weeks: int
+    backup_daily_incremental_at: str
+    backup_weekly_full_at: str
     backup_freeze_after_days: int
     telemetry_enabled: bool
     document: Mapping[str, Any]
@@ -100,6 +110,9 @@ class Settings:
                 f"磁盘阈值倒挂：disk_min_free_pct={disk_min} 必须小于 disk_warn_pct={disk_warn}",
                 doc_ref="§3.4",
             )
+        layout = str(_optional(document, "storage.local_archive.layout", "by_year"))
+        if layout != "by_year":
+            raise AppError("CFG-5002", f"存档布局只支持 by_year，当前 {layout!r}", doc_ref="§3.4")
         return cls(
             tenant_id=str(_require(document, "tenant_id")),
             corpid=str(_require(document, "wecom.corpid")),
@@ -125,12 +138,28 @@ class Settings:
             ),
             runtime_db_path=_path(document, "storage.local_runtime.path", base_dir),
             archive_path=_path(document, "storage.local_archive.path", base_dir),
+            archive_layout=layout,
+            archive_store_ofd=bool(_optional(document, "storage.local_archive.store_ofd", True)),
+            archive_store_xml=bool(_optional(document, "storage.local_archive.store_xml", True)),
             authorized_confirmer_ids=confirmers,
             max_amount_per_invoice=int(_require(document, "invoice.max_amount_per_invoice")),
             daily_limit=int(_optional(document, "invoice.daily_limit", 0)),
             confirm_mode=str(_require(document, "invoice.confirm_mode")),
             disk_min_free_pct=disk_min,
             disk_warn_pct=disk_warn,
+            backup_enabled=bool(_optional(document, "storage.backup.enabled", True)),
+            backup_target_ref=str(_optional(document, "storage.backup.target_ref", "")),
+            backup_key_ref=str(_optional(document, "storage.backup.key_ref", "")),
+            backup_verify_after_write=bool(
+                _optional(document, "storage.backup.verify_after_write", True)
+            ),
+            backup_retention_full_weeks=int(
+                _optional(document, "storage.backup.retention_full_weeks", 8)
+            ),
+            backup_daily_incremental_at=str(
+                _optional(document, "storage.backup.daily_incremental_at", "02:00")
+            ),
+            backup_weekly_full_at=str(_optional(document, "storage.backup.weekly_full_at", "SUN 03:00")),
             backup_freeze_after_days=int(_optional(document, "storage.backup.freeze_after_days", 14)),
             telemetry_enabled=bool(_optional(document, "ops.telemetry.enabled", False)),
             document=MappingProxyType(dict(document)),

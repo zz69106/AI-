@@ -17,6 +17,8 @@ from typing import Any
 from app.adapters.invoice_tools_stub import StubInvoiceTools
 from app.adapters.lemon_stub import LemonStub
 from app.adapters.model_client import DeepSeekClient, ModelClient
+from app.archive.service import ArchiveService
+from app.backup.service import BackupService
 from app.clock import Clock, SystemClock
 from app.config.loader import LoadedConfig, load_config
 from app.config.secrets import SecretProvider, resolve_provider
@@ -28,6 +30,8 @@ from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import InvoicePipeline
 from app.storage.db import Database
 from app.storage.migrate import apply_migrations
+from app.storage.repo_archive import ArchiveRepo
+from app.storage.repo_backup import BackupRepo
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_ledger import LedgerRepo
 from app.storage.repo_org import OrgRepo
@@ -44,12 +48,16 @@ class App:
     ledger: LedgerRepo
     orgs: OrgRepo
     health: HealthRepo
+    archive_repo: ArchiveRepo
+    backup_repo: BackupRepo
     state_machine: StateMachine
     pipeline: InvoicePipeline
     gateway: SessionGateway
     intent: IntentResolver
     model: ModelClient
     invoice_tools: Any
+    archive: ArchiveService
+    backup: BackupService
     secrets: SecretProvider | None
     clock: Clock
     report: HealthReport
@@ -82,13 +90,33 @@ def boot(
     apply_migrations(db, clock=active_clock)
 
     health = HealthRepo()
-    report = startup_check(db=db, health=health, settings=settings, clock=active_clock)
+    report = startup_check(
+        db=db, health=health, settings=settings, clock=active_clock, provider=provider
+    )
 
     tasks = TaskRepo()
     tickets = TicketRepo()
     ledger = LedgerRepo()
     orgs = OrgRepo()
+    archive_repo = ArchiveRepo()
+    backup_repo = BackupRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
+    archive = ArchiveService(
+        db=db,
+        tasks=tasks,
+        archive_repo=archive_repo,
+        ledger=ledger,
+        clock=active_clock,
+        settings=settings,
+    )
+    backup = BackupService(
+        db=db,
+        health=health,
+        repo=backup_repo,
+        settings=settings,
+        clock=active_clock,
+        provider=provider,
+    )
     tools = invoice_tools or StubInvoiceTools(tax_rate=settings.tax_rate_for("服务费"))
     model = model_client or DeepSeekClient(
         endpoint=settings.model_endpoint,
@@ -109,6 +137,7 @@ def boot(
         lemon=LemonStub(),
         settings=settings,
         clock=active_clock,
+        archive=archive,
     )
     gateway = SessionGateway(
         db=db,
@@ -128,12 +157,16 @@ def boot(
         ledger=ledger,
         orgs=orgs,
         health=health,
+        archive_repo=archive_repo,
+        backup_repo=backup_repo,
         state_machine=state_machine,
         pipeline=pipeline,
         gateway=gateway,
         intent=intent,
         model=model,
         invoice_tools=tools,
+        archive=archive,
+        backup=backup,
         secrets=provider,
         clock=active_clock,
         report=report,

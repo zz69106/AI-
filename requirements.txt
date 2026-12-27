@@ -3,3 +3,6 @@ pytest>=8.0
 
 # S1 真入口：企微智能机器人长连接 SDK
 wecom-aibot-python-sdk>=1.0.2,<2
+
+# S3 备份：AES-256-GCM（备份文件含税号与金额，必须加密）
+cryptography>=42

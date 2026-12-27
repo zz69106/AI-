@@ -20,12 +20,14 @@ def clock() -> FixedClock:
     return FixedClock(dt.datetime(2026, 12, 27, 6, 0, tzinfo=dt.timezone.utc))
 
 
-def write_config(tmp_path: Path) -> tuple[Path, Path]:
+def write_config(tmp_path: Path, patch=None) -> tuple[Path, Path]:
     document = copy.deepcopy(json.loads(TEMPLATE.read_text(encoding="utf-8")))
     document["tenant_id"] = "tenant-test"
     document["wecom"]["corpid"] = "ww-test-corp"
     document["storage"]["local_runtime"]["path"] = str(tmp_path / "runtime.db")
     document["storage"]["local_archive"]["path"] = str(tmp_path / "archive")
+    if patch is not None:
+        patch(document)
 
     config_path = tmp_path / "test.config.json"
     config_path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -35,11 +37,20 @@ def write_config(tmp_path: Path) -> tuple[Path, Path]:
     return config_path, key_path
 
 
-def make_app(tmp_path: Path, sink=None, *, model=None, tools=None) -> App:
-    config_path, key_path = write_config(tmp_path)
+def make_app(
+    tmp_path: Path,
+    sink=None,
+    *,
+    model=None,
+    tools=None,
+    allow_env_secrets: bool = False,
+    patch=None,
+) -> App:
+    config_path, key_path = write_config(tmp_path, patch=patch)
     return boot(
         config_path,
         key_file=key_path,
+        allow_env_secrets=allow_env_secrets,
         clock=clock(),
         sink=sink,
         model_client=model or DefaultTestModel(),

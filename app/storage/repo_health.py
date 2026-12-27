@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from app.clock import parse_iso
 
@@ -22,6 +22,17 @@ class HealthRepo:
             "SELECT * FROM backup_run WHERE status = 'ok' ORDER BY finished_at DESC LIMIT 1"
         ).fetchone()
         return None if row is None else dict(row)
+
+    def last_verified_readable_at(self, tx: sqlite3.Connection) -> str | None:
+        """最近一次"写后回读校验通过"的备份完成时间（§4.2.3）。"""
+        row = tx.execute(
+            """
+            SELECT finished_at FROM backup_run
+             WHERE status = 'ok' AND verify_ok = 1 AND finished_at IS NOT NULL
+             ORDER BY finished_at DESC, id DESC LIMIT 1
+            """
+        ).fetchone()
+        return None if row is None else str(row["finished_at"])
 
     def backup_age_days(self, tx: sqlite3.Connection, now_iso: str) -> int | None:
         latest = self.latest_backup(tx)
@@ -59,14 +70,16 @@ class HealthRepo:
         last_offline_copy_at: str | None = None,
         last_verified_readable_at: str | None = None,
         backup_key_ok: bool | None = None,
+        alerts: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         tx.execute(
             """
             INSERT INTO health_snapshot (
                 snapshot_at, mode, disk_free_pct, disk_free_bytes_by_volume, integrity_check_at,
                 integrity_ok, last_backup_at, backup_age_days, consecutive_backup_fail_days,
-                last_offline_copy_at, last_verified_readable_at, backup_key_ok, alert_last_delivered_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                last_offline_copy_at, last_verified_readable_at, backup_key_ok, alert_last_delivered_at,
+                alerts_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
             """,
             (
                 snapshot_at,
@@ -82,8 +95,20 @@ class HealthRepo:
                 last_offline_copy_at,
                 last_verified_readable_at,
                 None if backup_key_ok is None else (1 if backup_key_ok else 0),
+                None if alerts is None else json.dumps(list(alerts), ensure_ascii=False, sort_keys=True),
             ),
         )
+
+    def latest_snapshot(self, tx: sqlite3.Connection) -> dict[str, Any] | None:
+        row = tx.execute(
+            "SELECT * FROM health_snapshot ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        snapshot = dict(row)
+        raw = snapshot.get("alerts_json")
+        snapshot["alerts"] = [] if raw is None else json.loads(raw)
+        return snapshot
 
     # --- 运行开关（回退用）--------------------------------------------------
 

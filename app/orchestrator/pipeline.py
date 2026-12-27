@@ -67,6 +67,7 @@ class InvoicePipeline:
         lemon: LemonPort,
         settings: Any,
         clock: Clock,
+        archive: Any | None = None,
     ) -> None:
         self.db = db
         self.sm = state_machine
@@ -78,6 +79,7 @@ class InvoicePipeline:
         self.lemon = lemon
         self.settings = settings
         self.clock = clock
+        self.archive = archive
 
     def _now(self) -> str:
         return iso(self.clock.now())
@@ -482,6 +484,17 @@ class InvoicePipeline:
             evidence_ref=evidence,
             patch={"reconcile": {"by": by, "at": now, "evidence": evidence, "conclusion": conclusion}},
         )
+
+    # --- 5. 成功后存档（S3）--------------------------------------------------
+
+    def archive_artifacts(self, task_id: str, artifacts: Mapping[str, bytes], *, by: str = "system"):
+        """开票成功后的产物落盘入口（PDF/OFD/XML → 本地归档，按年布局）。
+
+        只接受 ``SUCCEEDED`` 任务；落盘口径与单向状态机由 ``ArchiveService`` 负责。
+        """
+        if self.archive is None:
+            raise AppError("ARCHIVE_UNAVAILABLE", "未装配存档服务", doc_ref="§4.2.5")
+        return self.archive.archive_task(task_id, artifacts, by=by)
 
     # --- 辅助 ---------------------------------------------------------------
 
