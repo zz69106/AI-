@@ -219,10 +219,12 @@ PAGE_HTML = """<!doctype html>
         else node.setAttribute(key, value);
       });
     }
-    children.forEach(function (child) {
+    function append(child) {
       if (child === null || child === undefined) return;
+      if (Array.isArray(child)) { child.forEach(append); return; }
       node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
-    });
+    }
+    children.forEach(append);
     return node;
   }
 

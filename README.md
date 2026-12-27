@@ -26,7 +26,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 264 passed
+python -m pytest -q tests                            # 265 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key

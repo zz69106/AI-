@@ -263,3 +263,19 @@ def test_get_endpoints_do_not_write(tmp_path):
     finally:
         server.stop()
         app.close()
+
+
+def test_spa_is_self_contained_and_has_five_sections():
+    """单页应用不引外部资源（本机可能没外网），且五个区块入口都在。"""
+    from app.console.spa import PAGE_HTML
+
+    lowered = PAGE_HTML.lower()
+    assert "<script src" not in lowered
+    assert "<link" not in lowered
+    assert "http://" not in lowered.replace("http://127.0.0.1", "")
+    assert "https://" not in lowered
+
+    for label in ("任务看板", "待办队列", "台账", "备份健康", "审计查询"):
+        assert label in PAGE_HTML
+    for action in ("重发 PDF", "重生成短链", "确认对账", "补录产物"):
+        assert action in PAGE_HTML
