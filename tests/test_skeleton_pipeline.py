@@ -214,6 +214,7 @@ def test_unknown_is_not_terminal_and_needs_manual_reconcile(tmp_path):
 def test_amount_over_limit_is_rejected_before_task(tmp_path):
     app = make_app(tmp_path)
     try:
+        seed_org(app)
         text = "给杭州测试贸易有限公司（税号 91330100MA2TEST01X）开一张 9999999 元的数电普票"
         result = app.gateway.ingest(frame(text, msgid="msg-over"))
         assert result.error_code == "INV-2002"

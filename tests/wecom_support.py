@@ -6,10 +6,42 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from app.clock import iso
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_reply import AibotReplySink
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "wecom"
+FIXTURE_GROUP_CHAT_ID = "FIXTURE_CHAT_GROUP_0001"
+
+
+def bind_fixture_group(app: Any) -> None:
+    """给长连接样本群绑两家主体：解析为 N，保持既有「手点主体」用例。"""
+    now = iso(app.clock.now())
+    tenant = app.settings.tenant_id
+    with app.db.transaction() as tx:
+        for org_id, name, tax_no in (
+            ("org-1", "杭州示例科技有限公司", "91330100MA2ABCDE1X"),
+            ("org-test-2", "杭州第二示例有限公司", "91330100MA2TEST02X"),
+        ):
+            app.orgs.upsert(
+                tx,
+                tenant_id=tenant,
+                org_id=org_id,
+                seller_name=name,
+                seller_tax_no=tax_no,
+                default_invoice_type="数电普票",
+                now=now,
+            )
+            app.bindings.add_org(
+                tx,
+                tenant_id=tenant,
+                chat_type="group",
+                chat_id=FIXTURE_GROUP_CHAT_ID,
+                org_id=org_id,
+                created_by="test",
+                now=now,
+            )
+
 
 
 def load_frame(name: str) -> dict[str, Any]:
@@ -55,6 +87,7 @@ def make_ingress(
     client: FakeAibotClient,
     **kwargs: Any,
 ) -> WeComAibotIngress:
+    bind_fixture_group(app)
     ingress = WeComAibotIngress(
         gateway=app.gateway,
         sink=sink,

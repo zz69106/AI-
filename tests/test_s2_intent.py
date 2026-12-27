@@ -11,7 +11,7 @@ import pytest
 
 from app.adapters.model_client import DeepSeekClient, ModelTransportError
 from tests.model_support import ScriptedModel, final_json, response, tool_call
-from tests.skeleton_support import frame, make_app
+from tests.skeleton_support import frame, make_app, seed_org
 
 
 def _counts(app) -> tuple[int, int]:
@@ -78,6 +78,7 @@ def test_tool_call_enters_transaction_and_amounts_are_code_computed(tmp_path):
     )
     app = make_app(tmp_path, model=model)
     try:
+        seed_org(app)
         result = app.gateway.ingest(
             frame("帮杭州测试贸易有限公司开一张 1000 元的数电普票", msgid="s2-create")
         )

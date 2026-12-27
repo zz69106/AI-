@@ -17,7 +17,7 @@ from pathlib import Path
 from app.adapters.invoice_tools_lemon import LemonInvoiceTools
 from app.adapters.lemon_cli import LemonCli, LemonCliConfig
 from tests.model_support import ScriptedModel, final_json, response, tool_call
-from tests.skeleton_support import frame, make_app
+from tests.skeleton_support import frame, make_app, seed_org
 
 FIXTURES = Path(__file__).parent / "fixtures" / "lemon"
 
@@ -116,6 +116,7 @@ def test_backfill_hits_real_unique_customer_and_creates_task(tmp_path):
     )
     app = _app(tmp_path, model, tools)
     try:
+        seed_org(app)
         result = app.gateway.ingest(
             frame(f"给{REAL_NAME}开一张 1000 元的数电普票，服务费", msgid="s5-backfill-hit")
         )
@@ -155,6 +156,7 @@ def test_customer_id_placeholder_is_restored_before_fact_lookup(tmp_path):
     )
     app = _app(tmp_path, model, tools)
     try:
+        seed_org(app)
         result = app.gateway.ingest(
             frame(f"给{REAL_TAX_NO}开一张 1000 元的数电普票", msgid="s5-customer-id-placeholder")
         )
@@ -193,6 +195,7 @@ def test_backfill_by_tax_no_only_hits_unique_customer(tmp_path):
     )
     app = _app(tmp_path, model, tools)
     try:
+        seed_org(app)
         result = app.gateway.ingest(frame("开一张 1000 元的数电普票", msgid="s5-backfill-tax"))
 
         task = _task(app, result.task_id)

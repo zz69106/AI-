@@ -166,6 +166,13 @@ class SessionGateway:
         if extraction is None:
             return self._finish_failure(event, outcome, now)
 
+        resolution = None
+        if not extraction.missing:
+            # 建单前先解析「会话可开 C ∩ 用户可开 U」：0 家直接拒收，不建任务。
+            resolution = self.pipeline.resolve_org(event)
+            if resolution.is_reject:
+                return self._finish_org_rejected(event, resolution, now)
+
         inserted = self._record(
             event,
             lane="transaction",
@@ -189,18 +196,26 @@ class SessionGateway:
                 )
                 reply_text = extraction.clarify_question
             else:
-                task = self.pipeline.start(
+                task = self.pipeline.begin(
                     event,
                     extraction=extraction,
                     tool_calls=outcome.tool_calls,
                     model_input_hash=outcome.model_input_hash,
                     model_output_hash=outcome.model_output_hash,
+                    resolution=resolution,
                 )
-                reply_text = (
-                    "已收到开票请求，主体待定。"
-                    f"任务号末 6 位 {task['task_id'][-6:]}，"
-                    "请在点选入口选择开票主体（凭证 5 分钟内有效）。"
-                )
+                if resolution is not None and resolution.is_auto:
+                    reply_text = (
+                        f"已收到开票请求，{resolution.message}。"
+                        f"任务号末 6 位 {task['task_id'][-6:]}，已进入后续处理。"
+                    )
+                else:
+                    reply_text = (
+                        "已收到开票请求，主体待定。"
+                        f"任务号末 6 位 {task['task_id'][-6:]}，"
+                        "该会话可开主体不止一家：选项只发给发起人（1v1），"
+                        "请发起人回复序号确认（5 分钟内有效），不在群内展示名单。"
+                    )
         except AppError as exc:
             reply = Reply(text=f"处理失败：{exc.code}（{exc.message}）")
             self._audit_intent(event, outcome, outcome_label="error", now=now, error_code=exc.code)
@@ -223,6 +238,47 @@ class SessionGateway:
         self._mark_replied(event["event_id"], "sent")
         self.sink.send(reply)
         return IngestResult(accepted=True, lane="transaction", task_id=task["task_id"], reply=reply)
+
+    def _finish_org_rejected(
+        self, event: Mapping[str, Any], resolution: Any, now: str
+    ) -> IngestResult:
+        code = resolution.code or "CHAT_BIND_REJECTED"
+        inserted = self._record(
+            event,
+            lane="transaction",
+            decision="rejected",
+            decision_code=code,
+            text=None,
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane="transaction")
+        with self.db.transaction() as tx:
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=event.get("user_id") or "system",
+                action="org.resolve",
+                outcome="denied",
+                trace_id=event.get("trace_id"),
+                event_id=event["event_id"],
+                corpid=event.get("corpid"),
+                chat_id=event.get("chat_id"),
+                user_id=event.get("user_id"),
+                lane="transaction",
+                object_type="session_event",
+                object_id=event["event_id"],
+                error_code=code,
+                detail={
+                    "scope": resolution.scope,
+                    "binding_count": resolution.binding_count,
+                },
+            )
+        reply = Reply(text=resolution.message)
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(reply)
+        return IngestResult(accepted=False, lane="transaction", reply=reply, error_code=code)
 
     def _finish_blocked(self, event: Mapping[str, Any], outcome: IntentOutcome, now: str) -> IngestResult:
         code = outcome.blocked_code or "MODEL_FACT_UNVERIFIED"

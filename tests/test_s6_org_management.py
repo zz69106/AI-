@@ -17,6 +17,8 @@ import pytest
 from app.cli import main
 from app.clock import iso
 from app.errors import AppError
+from app.gateway.session import build_event
+from app.orchestrator.slots import InvoiceExtraction
 from tests.skeleton_support import ORDER_TEXT, frame, make_app, seed_org, write_config
 
 # 虚构税号（校验位按 GB 32100 算过，非真实企业）
@@ -43,6 +45,24 @@ def _ingest(app, msgid: str = "msg-1") -> str:
     result = app.gateway.ingest(frame(ORDER_TEXT, msgid=msgid))
     assert result.accepted and result.task_id
     return result.task_id
+
+
+def _start_need_org(app, *, user_id: str = "zhangsan", msgid: str = "msg-manual") -> str:
+    """直接建 NEED_ORG 任务：这些用例只测 grant 判定，不经过会话绑定解析。"""
+    event = build_event(frame(ORDER_TEXT, msgid=msgid), now=iso(app.clock.now()))
+    event["user_id"] = user_id
+    task = app.pipeline.start(
+        event,
+        extraction=InvoiceExtraction(
+            buyer_name="杭州测试贸易有限公司",
+            buyer_tax_no="91330100MA2TEST01X",
+            amount_with_tax=100000,
+            invoice_type="数电普票",
+            item_name="服务费",
+            buyer_verified=True,
+        ),
+    )
+    return task["task_id"]
 
 
 # --- 1. 税号校验 -------------------------------------------------------------
@@ -200,7 +220,7 @@ def test_grant_add_is_idempotent_and_revoke_blocks_selection_immediately(tmp_pat
         assert again["created"] is False
         assert active_rows == 1
 
-        task_id = _ingest(app)
+        task_id = _start_need_org(app)
         app.pipeline.issue_ticket(
             task_id, org_id=org_id, source="private_chat", issued_by="system", user_id="zhangsan"
         )
@@ -234,7 +254,7 @@ def test_grants_gate_only_after_first_grant_is_recorded(tmp_path):
         now = iso(app.clock.now())
 
         # 没有任何授权记录 → 旧口径：本机构 active 主体都可选
-        first_task = _ingest(app, msgid="msg-1")
+        first_task = _start_need_org(app, msgid="msg-1")
         app.pipeline.issue_ticket(
             first_task, org_id=org_id, source="private_chat", issued_by="system", user_id="lisi"
         )
@@ -245,7 +265,7 @@ def test_grants_gate_only_after_first_grant_is_recorded(tmp_path):
             )
 
         # 一旦有授权记录，未获授权的人立刻被拦
-        second_task = _ingest(app, msgid="msg-2")
+        second_task = _start_need_org(app, user_id="lisi", msgid="msg-2")
         with pytest.raises(AppError) as exc:
             app.pipeline.issue_ticket(
                 second_task, org_id=org_id, source="private_chat", issued_by="system", user_id="lisi"

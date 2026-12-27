@@ -32,6 +32,7 @@ from app.storage.db import Database
 from app.storage.migrate import apply_migrations
 from app.storage.repo_archive import ArchiveRepo
 from app.storage.repo_backup import BackupRepo
+from app.storage.repo_binding import ChatBindingRepo
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_ledger import LedgerRepo
 from app.storage.repo_org import OrgRepo
@@ -47,6 +48,7 @@ class App:
     tickets: TicketRepo
     ledger: LedgerRepo
     orgs: OrgRepo
+    bindings: ChatBindingRepo
     health: HealthRepo
     archive_repo: ArchiveRepo
     backup_repo: BackupRepo
@@ -98,6 +100,7 @@ def boot(
     tickets = TicketRepo()
     ledger = LedgerRepo()
     orgs = OrgRepo()
+    bindings = ChatBindingRepo()
     archive_repo = ArchiveRepo()
     backup_repo = BackupRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
@@ -138,6 +141,7 @@ def boot(
         settings=settings,
         clock=active_clock,
         archive=archive,
+        bindings=bindings,
     )
     gateway = SessionGateway(
         db=db,
@@ -156,6 +160,7 @@ def boot(
         tickets=tickets,
         ledger=ledger,
         orgs=orgs,
+        bindings=bindings,
         health=health,
         archive_repo=archive_repo,
         backup_repo=backup_repo,

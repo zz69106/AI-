@@ -87,6 +87,14 @@ ORDER_TEXT = "给杭州测试贸易有限公司（税号 91330100MA2TEST01X）�
 
 
 def seed_org(app: App, org_id: str = "org-1") -> str:
+    """种一个主体，并把测试群 ``chat-1`` 绑到「两家」主体。
+
+    绑两家是有意的：解析结果会是 N（需要手点），既有测试仍可走
+    ``issue_ticket → redeem_ticket`` 的手动流程；只绑一家会触发自动定主体，
+    那属于新增的绑定测试要单独覆盖的路径。
+    """
+    second = "org-test-2" if org_id != "org-test-2" else "org-test-1"
+    now = iso(clock().now())
     with app.db.transaction() as tx:
         app.orgs.upsert(
             tx,
@@ -95,6 +103,25 @@ def seed_org(app: App, org_id: str = "org-1") -> str:
             seller_name="杭州示例科技有限公司",
             seller_tax_no="91330100MA2ABCDE1X",
             default_invoice_type="数电普票",
-            now=iso(clock().now()),
+            now=now,
         )
+        app.orgs.upsert(
+            tx,
+            tenant_id=app.settings.tenant_id,
+            org_id=second,
+            seller_name="杭州第二示例有限公司",
+            seller_tax_no="91330100MA2TEST02X",
+            default_invoice_type="数电普票",
+            now=now,
+        )
+        for item in (org_id, second):
+            app.bindings.add_org(
+                tx,
+                tenant_id=app.settings.tenant_id,
+                chat_type="group",
+                chat_id="chat-1",
+                org_id=item,
+                created_by="test",
+                now=now,
+            )
     return org_id

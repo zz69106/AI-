@@ -407,6 +407,226 @@ def cmd_grant_revoke(args: argparse.Namespace) -> int:
         app.close()
 
 
+def _binding_target(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """把 CLI 参数归一成 (chat_id, user_id)，并做互斥校验。"""
+    chat_type = args.chat_type
+    if chat_type == "group":
+        if not str(args.chat_id or "").strip():
+            raise AppError("CHAT_BIND_CHAT_ID_REQUIRED", "群聊绑定必须给 --chat-id", exit_code=2)
+        if str(args.user_id or "").strip():
+            raise AppError(
+                "CHAT_BIND_TARGET_CONFLICT", "群聊绑定按 chat_id，不能同时给 --user-id", exit_code=2
+            )
+        return str(args.chat_id).strip(), None
+    if not str(args.user_id or "").strip():
+        raise AppError("CHAT_BIND_USER_REQUIRED", "单聊绑定必须给 --user-id", exit_code=2)
+    if str(args.chat_id or "").strip():
+        raise AppError(
+            "CHAT_BIND_TARGET_CONFLICT", "单聊绑定按 user_id，不能同时给 --chat-id", exit_code=2
+        )
+    return None, str(args.user_id).strip()
+
+
+def cmd_bind_list(args: argparse.Namespace) -> int:
+    app = _open_app(args)
+    try:
+        with app.db.transaction() as tx:
+            rows = app.bindings.list(
+                tx,
+                app.settings.tenant_id,
+                chat_type=args.chat_type,
+                chat_id=args.chat_id,
+                user_id=args.user_id,
+                include_disabled=args.include_disabled,
+            )
+        if not rows:
+            print("没有匹配的会话主体绑定：用 bind-add 绑定群或单聊。")
+            return 0
+        _print_table(
+            ("类型", "会话/用户", "org_id", "主体", "范围", "默认", "状态", "创建人", "更新时间"),
+            [
+                (
+                    "群聊" if row["chat_type"] == "group" else "单聊",
+                    row["chat_id"] or row["user_id"],
+                    row["org_id"] or "—",
+                    (
+                        "全部 active 主体（scope=all）"
+                        if row["scope"] == "all"
+                        else (row["seller_name"] or "（主体已不在清单）")
+                    ),
+                    row["scope"],
+                    "是" if row["is_default"] else "—",
+                    row["status"],
+                    row["created_by"],
+                    row["updated_at"],
+                )
+                for row in rows
+            ],
+        )
+        print()
+        print("绑定只是会话范围，不是授权：最终可用主体仍要与用户授权求交集。")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_bind_add(args: argparse.Namespace) -> int:
+    chat_id, user_id = _binding_target(args)
+    org_ids = list(args.org_id or [])
+    if args.all and org_ids:
+        raise AppError("CHAT_BIND_TARGET_CONFLICT", "不能同时指定 --org-id 与 --all", exit_code=2)
+    if not args.all and not org_ids:
+        raise AppError("CHAT_BIND_ORG_REQUIRED", "请给 --org-id，或用 --all 做全绑定", exit_code=2)
+    if args.all:
+        if args.chat_type != "group":
+            raise AppError("CHAT_BIND_ALL_ONLY_GROUP", "scope=all 只允许群聊", exit_code=2)
+        if not args.confirm_internal_admin_group:
+            raise AppError(
+                "CHAT_BIND_ALL_REQUIRES_ADMIN_CONFIRM",
+                "scope=all 只用于内部管理群；确认时加 --confirm-internal-admin-group",
+                exit_code=2,
+            )
+    if args.default and (args.chat_type != "single" or len(org_ids) != 1):
+        raise AppError(
+            "CHAT_BIND_DEFAULT_ONLY_SINGLE",
+            "--default 只允许单聊且一次只绑定一个主体",
+            exit_code=2,
+        )
+
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        tenant_id = app.settings.tenant_id
+        if args.all:
+            with app.db.transaction() as tx:
+                row = app.bindings.add_all(
+                    tx, tenant_id=tenant_id, chat_id=chat_id or "", created_by=args.by, now=now
+                )
+                app.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=args.by,
+                    action="chat_bind.add_all",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=f"group:{chat_id}",
+                    detail={"scope": "all", "changed": row["changed"]},
+                )
+            if row["changed"]:
+                print(f"已设置全绑定（scope=all）：{chat_id}")
+                print("全绑定只用于内部管理群；它不收窄候选，但仍要与用户授权求交集。")
+            else:
+                print(f"已存在全绑定（scope=all）：{chat_id}（未改动）")
+            return 0
+
+        for org_id in org_ids:
+            with app.db.transaction() as tx:
+                org = app.orgs.get_any(tx, tenant_id, org_id)
+                if org is None:
+                    raise AppError("ORG_NOT_FOUND", f"主体不存在：{org_id}")
+                if org["status"] != "active":
+                    raise AppError("ORG_INACTIVE", f"主体 {org_id} 已停用，不能绑定")
+                row = app.bindings.add_org(
+                    tx,
+                    tenant_id=tenant_id,
+                    chat_type=args.chat_type,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    org_id=org_id,
+                    is_default=bool(args.default),
+                    created_by=args.by,
+                    now=now,
+                )
+                app.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=args.by,
+                    action="chat_bind.add",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=f"{args.chat_type}:{chat_id or user_id}:{org_id}",
+                    detail={
+                        "changed": row["changed"],
+                        "reactivated": row["reactivated"],
+                        "default": bool(row.get("is_default")),
+                    },
+                )
+            if row["changed"]:
+                action = "已重新启用" if row["reactivated"] else "已绑定"
+                suffix = "（默认）" if row.get("is_default") else ""
+                print(f"{action}：{chat_id or user_id} → {org_id}{suffix}")
+            else:
+                print(f"已存在：{chat_id or user_id} → {org_id}（未改动）")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_bind_remove(args: argparse.Namespace) -> int:
+    chat_id, user_id = _binding_target(args)
+    org_ids = list(args.org_id or [])
+    if args.all and org_ids:
+        raise AppError("CHAT_BIND_TARGET_CONFLICT", "不能同时指定 --org-id 与 --all", exit_code=2)
+    if not args.all and not org_ids:
+        raise AppError("CHAT_BIND_ORG_REQUIRED", "请给 --org-id，或用 --all 移除全绑定", exit_code=2)
+    if args.all and args.chat_type != "group":
+        raise AppError("CHAT_BIND_ALL_ONLY_GROUP", "scope=all 只允许群聊", exit_code=2)
+
+    app = _open_app(args)
+    try:
+        now = iso(app.clock.now())
+        tenant_id = app.settings.tenant_id
+        if args.all:
+            with app.db.transaction() as tx:
+                row = app.bindings.remove_all(
+                    tx, tenant_id=tenant_id, chat_id=chat_id or "", removed_by=args.by, now=now
+                )
+                app.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=args.by,
+                    action="chat_bind.remove_all",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=f"group:{chat_id}",
+                    detail={"scope": "all"},
+                )
+            print(f"已移除全绑定（scope=all）：{chat_id}（逻辑停用，历史留痕保留）")
+            _ = row
+            return 0
+
+        for org_id in org_ids:
+            with app.db.transaction() as tx:
+                app.bindings.remove_org(
+                    tx,
+                    tenant_id=tenant_id,
+                    chat_type=args.chat_type,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    org_id=org_id,
+                    removed_by=args.by,
+                    now=now,
+                )
+                app.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=args.by,
+                    action="chat_bind.remove",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=f"{args.chat_type}:{chat_id or user_id}:{org_id}",
+                    detail={"status": "disabled"},
+                )
+            print(f"已移除：{chat_id or user_id} → {org_id}（逻辑停用，历史留痕保留）")
+        return 0
+    finally:
+        app.close()
+
+
 def cmd_demo(args: argparse.Namespace) -> int:
     app = _open_app(args)
     try:
@@ -421,6 +641,15 @@ def cmd_demo(args: argparse.Namespace) -> int:
                     seller_name=name,
                     seller_tax_no=tax_no,
                     default_invoice_type="数电普票",
+                    now=now,
+                )
+                app.bindings.add_org(
+                    tx,
+                    tenant_id=app.settings.tenant_id,
+                    chat_type="group",
+                    chat_id="chat-demo-01",
+                    org_id=org_id,
+                    created_by="demo",
                     now=now,
                 )
 
@@ -742,6 +971,43 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--org-id", required=True)
     p.add_argument("--by", default="ops", help="操作者（审计留痕）")
     p.set_defaults(func=cmd_grant_revoke)
+
+    p = sub.add_parser("bind-list", help="列群 / 单聊的主体绑定（会话范围，不是授权）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--chat-type", choices=("group", "single"), default=None)
+    p.add_argument("--chat-id", default=None, help="只看某个群")
+    p.add_argument("--user-id", default=None, help="只看某个单聊用户")
+    p.add_argument("--include-disabled", action="store_true", help="连已停用的绑定一起列出")
+    p.set_defaults(func=cmd_bind_list)
+
+    p = sub.add_parser("bind-add", help="绑定群 / 单聊的可用主体范围")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--chat-type", required=True, choices=("group", "single"))
+    p.add_argument("--chat-id", default=None, help="群聊 chatid（单聊不要给）")
+    p.add_argument("--user-id", default=None, help="单聊 userid（群聊不要给）")
+    p.add_argument("--org-id", action="append", default=None, help="主体 org_id，可重复给多个")
+    p.add_argument("--all", action="store_true", help="群聊显式全绑定（scope=all）")
+    p.add_argument(
+        "--confirm-internal-admin-group",
+        action="store_true",
+        help="确认该群是内部管理群（scope=all 必填）",
+    )
+    p.add_argument("--default", action="store_true", help="单聊默认主体（一次只能绑一个主体）")
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_bind_add)
+
+    p = sub.add_parser("bind-remove", help="移除群 / 单聊的主体绑定（逻辑停用）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--chat-type", required=True, choices=("group", "single"))
+    p.add_argument("--chat-id", default=None, help="群聊 chatid（单聊不要给）")
+    p.add_argument("--user-id", default=None, help="单聊 userid（群聊不要给）")
+    p.add_argument("--org-id", action="append", default=None, help="主体 org_id，可重复给多个")
+    p.add_argument("--all", action="store_true", help="移除群聊的 scope=all 全绑定")
+    p.add_argument("--by", default="ops", help="操作者（审计留痕）")
+    p.set_defaults(func=cmd_bind_remove)
 
     p = sub.add_parser("demo", help="把一条消息走完主链路（模型 → 建单 → 到 AWAIT_CONFIRM）")
     p.add_argument("--config", required=True)

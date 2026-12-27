@@ -25,14 +25,16 @@ from contracts.validator import (
     validate_ticket_redeem,
 )
 
-from app.clock import Clock, iso, plus
+from app.clock import Clock, iso, parse_iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.gateway.reply import Reply
 from app.orchestrator.money import split_amount, yuan
+from app.orchestrator.org_binding import OrgResolution, OrgResolver
 from app.orchestrator.ports import LemonPort
 from app.orchestrator.slots import InvoiceExtraction
 from app.storage.db import Database
+from app.storage.repo_binding import ChatBindingRepo
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_ledger import LedgerRepo
 from app.storage.repo_org import OrgRepo
@@ -68,6 +70,7 @@ class InvoicePipeline:
         settings: Any,
         clock: Clock,
         archive: Any | None = None,
+        bindings: ChatBindingRepo | None = None,
     ) -> None:
         self.db = db
         self.sm = state_machine
@@ -80,6 +83,10 @@ class InvoicePipeline:
         self.settings = settings
         self.clock = clock
         self.archive = archive
+        self.bindings = bindings
+        self.org_resolver = (
+            OrgResolver(orgs=orgs, bindings=bindings) if bindings is not None else None
+        )
 
     def _now(self) -> str:
         return iso(self.clock.now())
@@ -156,6 +163,169 @@ class InvoicePipeline:
                 ("NEED_ORG", "need_org", "system"),
             ],
         )
+
+    # --- 1.1 会话主体解析（群 / 单聊 → 开票主体匹配库）----------------------
+
+    def resolve_org(self, event: Mapping[str, Any]) -> OrgResolution:
+        """按「会话范围 C ∩ 用户可开 U」解析主体；不建任务、不写 ticket。"""
+        if self.org_resolver is None:
+            raise AppError(
+                "CHAT_BIND_NOT_CONFIGURED",
+                "当前装配未启用会话主体绑定（缺少 ChatBindingRepo）",
+                doc_ref="S7",
+            )
+        with self.db.transaction() as tx:
+            return self.org_resolver.resolve(
+                tx,
+                tenant_id=self.settings.tenant_id,
+                chat_type=str(event["chat_type"]),
+                chat_id=event.get("chat_id"),
+                user_id=str(event["user_id"]),
+            )
+
+    def begin(
+        self,
+        event: Mapping[str, Any],
+        *,
+        extraction: InvoiceExtraction,
+        tool_calls: tuple[Mapping[str, Any], ...] = (),
+        model_input_hash: str = "",
+        model_output_hash: str = "",
+        resolution: OrgResolution | None = None,
+    ) -> dict[str, Any]:
+        """建单并按解析结果落主体：1 家自动定，N 家等 1v1 序号，0 家在建单前拒绝。"""
+        resolution = resolution or self.resolve_org(event)
+        if resolution.is_reject:
+            raise resolution.as_error()
+        task = self.start(
+            event,
+            extraction=extraction,
+            tool_calls=tool_calls,
+            model_input_hash=model_input_hash,
+            model_output_hash=model_output_hash,
+        )
+        self._stage_choices(task["task_id"], resolution)
+        if resolution.is_auto:
+            return self._auto_bind(task["task_id"], resolution, event)
+        return self.task(task["task_id"])
+
+    def _stage_choices(self, task_id: str, resolution: OrgResolution) -> None:
+        """把候选写进 ``org_pending``；群里不展示，只用于发起人 1v1 序号选择。"""
+        now = self._now()
+        with self.db.transaction() as tx:
+            task = self.tasks.load(tx, task_id)
+            envelope = self.tasks.envelope_of(tx, task_id)
+            if task["state"] != "NEED_ORG":
+                return
+            pending = dict(task.get("org_pending") or {})
+            pending.update(
+                {
+                    "selection": "private",
+                    "scope": resolution.scope,
+                    "binding_count": resolution.binding_count,
+                    "candidates": [item.as_dict() for item in resolution.candidates],
+                }
+            )
+            task["org_pending"] = pending
+            task["updated_at"] = now
+            self.tasks.update(tx, task)
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor="system",
+                action="org.candidates",
+                outcome="ok",
+                trace_id=task.get("trace_id"),
+                task_id=task_id,
+                event_id=task.get("event_id"),
+                corpid=envelope.get("corpid"),
+                chat_id=envelope.get("chat_id"),
+                user_id=envelope.get("initiator_user_id"),
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                detail={"count": len(resolution.candidates), "scope": resolution.scope},
+            )
+
+    def _auto_bind(
+        self, task_id: str, resolution: OrgResolution, event: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """唯一候选：出一张 ticket 并立即兑换，任务从 NEED_ORG 落到 PARSED。"""
+        candidate = resolution.candidates[0]
+        ticket = self.issue_ticket(
+            task_id,
+            org_id=candidate.org_id,
+            source="private_chat",
+            issued_by="system:chat_binding",
+            user_id=str(event["user_id"]),
+            chat_id_at_issue=str(event.get("chat_id") or ""),
+        )
+        return self.redeem_ticket(ticket["ticket_id"], redeemed_by=str(event["user_id"]))
+
+    def private_choices(self, task_id: str, *, user_id: str) -> dict[str, Any]:
+        """发起人 1v1 取序号列表；非发起人、无待选名单、已过期都明确拒绝。"""
+        now = self.clock.now()
+        with self.db.transaction() as tx:
+            task = self.tasks.load(tx, task_id)
+            envelope = self.tasks.envelope_of(tx, task_id)
+            if str(envelope.get("initiator_user_id")) != str(user_id):
+                raise AppError(
+                    "CHAT_BIND_NOT_INITIATOR",
+                    "主体选项只发给该任务的发起人，其他人不能查看",
+                    doc_ref="S7",
+                )
+            if task["state"] != "NEED_ORG":
+                raise AppError(
+                    "CHAT_BIND_NO_PENDING_SELECTION",
+                    f"任务当前状态 {task['state']}，没有待确认的主体选项",
+                    doc_ref="S7",
+                )
+            pending = task.get("org_pending") or {}
+            candidates = list(pending.get("candidates") or [])
+            if not candidates:
+                raise AppError(
+                    "CHAT_BIND_NO_PENDING_SELECTION", "任务没有待确认的主体选项", doc_ref="S7"
+                )
+            expire_at = pending.get("expire_at")
+            if expire_at and parse_iso(str(expire_at)) <= now:
+                raise AppError(
+                    "CHAT_BIND_SELECTION_EXPIRED",
+                    "主体选项已过期，请重新发起开票请求",
+                    doc_ref="S7",
+                )
+
+        lines = ["请回复序号选择开票主体（5 分钟内有效）："]
+        for index, item in enumerate(candidates, start=1):
+            lines.append(f"{index}. {item['seller_name']}")
+        return {
+            "task_id": task_id,
+            "expire_at": expire_at,
+            "candidates": candidates,
+            "prompt": "\n".join(lines),
+        }
+
+    def choose_org(
+        self, task_id: str, *, index: int, user_id: str
+    ) -> dict[str, Any]:
+        """发起人按序号选择：此时才出 1 张 ticket，并在同一次调用里立即兑换。"""
+        payload = self.private_choices(task_id, user_id=user_id)
+        candidates = payload["candidates"]
+        if not isinstance(index, int) or index < 1 or index > len(candidates):
+            raise AppError(
+                "CHAT_BIND_INDEX_INVALID",
+                f"序号必须在 1..{len(candidates)} 之间，收到 {index!r}",
+                doc_ref="S7",
+            )
+        candidate = candidates[index - 1]
+        ticket = self.issue_ticket(
+            task_id,
+            org_id=str(candidate["org_id"]),
+            source="private_chat",
+            issued_by="system:chat_binding",
+            user_id=user_id,
+            chat_id_at_issue="",
+        )
+        return self.redeem_ticket(ticket["ticket_id"], redeemed_by=user_id)
 
     def create_clarify(
         self,
