@@ -219,7 +219,10 @@ def test_no_binding_is_rejected_without_task(tmp_path):
             ledger = app.ledger.by_event(tx, "bind-none")
         assert ledger["decision"] == "rejected"
         assert ledger["decision_code"] == "CHAT_BIND_NONE"
-        assert "无绑定" in sink.replies[-1].text
+        assert sink.replies[-1].text == (
+            "这个群还没有绑定开票主体。请群管理员打开本机看板，"
+            "在「会话绑定」里给这个群勾选可用的开票主体。"
+        )
     finally:
         app.close()
 

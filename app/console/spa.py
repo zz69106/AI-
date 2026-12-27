@@ -133,6 +133,7 @@ PAGE_HTML = """<!doctype html>
       <button data-tab="board" class="active">任务看板</button>
       <button data-tab="todo">待办队列</button>
       <button data-tab="ledger">台账</button>
+      <button data-tab="bindings">会话绑定</button>
       <button data-tab="health">备份健康</button>
       <button data-tab="audit">审计查询</button>
     </nav>
@@ -191,6 +192,42 @@ PAGE_HTML = """<!doctype html>
   </form>
 </dialog>
 
+<dialog id="bindingDialog">
+  <div class="dlg-body">
+    <h2>会话绑定</h2>
+    <p class="muted small" id="bindingTarget"></p>
+    <p class="notice" id="bindingNote"></p>
+    <div class="field">
+      <label>可用的开票主体（可多选；取消勾选并保存即解除）</label>
+      <div id="bindingOrgs" class="row" style="align-items:flex-start;flex-direction:column;gap:6px"></div>
+    </div>
+    <div class="field">
+      <label>当前绑定</label>
+      <div id="bindingCurrent" class="row"></div>
+    </div>
+    <p class="muted small" id="bindingHint"></p>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" id="bindingScopeAll" class="ghost dark hidden">全绑定（内部管理群）</button>
+    <button type="button" id="bindingClear" class="ghost dark">清空全部</button>
+    <button type="button" id="bindingClose" class="ghost dark">关闭</button>
+    <button type="button" id="bindingSave">保存</button>
+  </div>
+</dialog>
+
+<dialog id="scopeAllDialog">
+  <div class="dlg-body">
+    <h2>全绑定（scope=all）二次确认</h2>
+    <p class="muted small">全绑定表示这个群可以选用本机构当前<strong>全部生效中的开票主体</strong>。</p>
+    <p class="muted small">仅限内部管理群。它只是「范围放开」，不等于给人授权：没有被授权的人依旧不能开。若本群已有按主体绑定，需先「清空全部」再设置。</p>
+    <label class="row"><input id="scopeAllConfirm" type="checkbox"> 我确认这是内部管理群，并理解上述含义</label>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" id="scopeAllCancel" class="ghost dark">取消</button>
+    <button type="button" id="scopeAllSubmit">确认全绑定</button>
+  </div>
+</dialog>
+
 <script>
 (function () {
   "use strict";
@@ -200,6 +237,8 @@ PAGE_HTML = """<!doctype html>
   var loginState = { authenticated: false };
   var loginBusy = false;
   var pendingTaskId = null;
+  var bindingsData = null;
+  var bindingContext = null;
   var filters = {
     ledger: { state: "", since: "", until: "", limit: "50" },
     audit: { taskId: "", action: "", since: "", until: "", limit: "100" }
@@ -432,6 +471,161 @@ PAGE_HTML = """<!doctype html>
     tick();
   }
 
+  function renderBindings(data) {
+    bindingsData = data;
+    var view = $("#view");
+    view.innerHTML = "";
+    view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
+      el("h2", { text: "会话绑定" }),
+      el("span", { class: "muted small", text: "按最近活跃倒序；数据来自入站台账" })
+    ));
+    view.appendChild(el("div", { class: "notice", text: data.note }));
+    if (!data.sessions.length) {
+      view.appendChild(el("div", { class: "empty", text: "系统还没有见过任何会话；等群里或单聊有人说话后再来看。" }));
+      return;
+    }
+    var head = el("tr", null, ["会话", "类型", "最近活跃", "当前绑定的主体", "操作"].map(function (text) {
+      return el("th", { text: text });
+    }));
+    var body = el("tbody");
+    data.sessions.forEach(function (session) {
+      var badgeClass = session.scope === "all" ? "badge required" : (session.scope === "org" ? "badge ok" : "badge");
+      var open = function (event) {
+        if (event) event.stopPropagation();
+        openBindingDialog(session);
+      };
+      var row = el("tr", { class: "clickable" },
+        el("td", { text: session.name }),
+        el("td", null, el("span", { class: "badge", text: session.chat_type === "group" ? "群" : "单聊" })),
+        el("td", { text: fmtTime(session.last_active_at) }),
+        el("td", null, el("span", { class: badgeClass, text: session.bound_label })),
+        el("td", null, el("button", { class: "link", text: "管理", onclick: open }))
+      );
+      row.addEventListener("click", open);
+      body.appendChild(row);
+    });
+    view.appendChild(el("table", null, el("thead", null, head), body));
+  }
+
+  function bindingPayload(extra) {
+    var payload = { chat_type: bindingContext.chat_type };
+    if (bindingContext.chat_type === "group") payload.chat_id = bindingContext.chat_id;
+    else payload.user_id = bindingContext.user_id;
+    Object.keys(extra || {}).forEach(function (key) { payload[key] = extra[key]; });
+    return payload;
+  }
+
+  function openBindingDialog(session) {
+    bindingContext = session;
+    $("#bindingTarget").textContent =
+      (session.chat_type === "group" ? "群：" : "单聊：") + session.name;
+    $("#bindingNote").textContent = bindingsData ? bindingsData.note : "";
+    var selected = {};
+    (session.bindings || []).forEach(function (item) { selected[item.org_id] = true; });
+
+    var orgBox = $("#bindingOrgs");
+    orgBox.innerHTML = "";
+    var orgs = (bindingsData && bindingsData.orgs) || [];
+    if (!orgs.length) {
+      orgBox.appendChild(el("div", { class: "empty", text: "还没有生效中的开票主体；先在主体清单里添加。" }));
+    }
+    orgs.forEach(function (org) {
+      var input = el("input", { type: "checkbox", value: org.org_id });
+      input.checked = !!selected[org.org_id];
+      if (session.scope === "all") input.disabled = true;
+      orgBox.appendChild(el("label", { class: "row" }, input, el("span", { text: org.seller_name })));
+    });
+
+    var current = $("#bindingCurrent");
+    current.innerHTML = "";
+    if (session.scope === "all") {
+      current.appendChild(el("span", { class: "badge required", text: "全绑定（所有生效主体）" }));
+    } else if (!(session.bindings || []).length) {
+      current.appendChild(el("span", { class: "muted small", text: "未绑定" }));
+    } else {
+      session.bindings.forEach(function (item) {
+        current.appendChild(el("span", { class: "row" },
+          el("span", { class: "badge ok", text: item.seller_name }),
+          el("button", { class: "link", text: "解绑", onclick: function () { removeBinding(item.org_id); } })
+        ));
+      });
+    }
+
+    $("#bindingScopeAll").classList.toggle("hidden", session.chat_type !== "group");
+    $("#bindingHint").textContent = session.scope === "all"
+      ? "当前为全绑定；要改回按主体绑定，请先「清空全部」。"
+      : "保存后立即生效；会话绑定只是范围，人员仍需被授权才能开。";
+    $("#bindingDialog").showModal();
+  }
+
+  function reloadBindings(reopen) {
+    return api("/api/chat-bindings").then(function (data) {
+      renderBindings(data);
+      if (!reopen || !bindingContext) return;
+      var match = null;
+      data.sessions.forEach(function (session) {
+        if (session.chat_type === bindingContext.chat_type && session.session_key === bindingContext.session_key) match = session;
+      });
+      if (match) openBindingDialog(match);
+      else $("#bindingDialog").close();
+    });
+  }
+
+  function saveBinding() {
+    if (!bindingContext) return;
+    var orgIds = [];
+    document.querySelectorAll("#bindingOrgs input[type=checkbox]").forEach(function (input) {
+      if (input.checked) orgIds.push(input.value);
+    });
+    if (!orgIds.length) {
+      window.alert("请至少勾选一个主体；要全部解除请用「清空全部」。");
+      return;
+    }
+    post("/api/chat-bindings/save", bindingPayload({ org_ids: orgIds })).then(function () {
+      showNotice("已保存会话绑定，立即生效。");
+      return reloadBindings(true);
+    }).catch(showError);
+  }
+
+  function removeBinding(orgId) {
+    if (!bindingContext) return;
+    if (!window.confirm("解除这个主体在本会话的绑定？其他主体不受影响。")) return;
+    post("/api/chat-bindings/remove", bindingPayload({ org_id: orgId })).then(function () {
+      showNotice("已解绑该主体。");
+      return reloadBindings(true);
+    }).catch(showError);
+  }
+
+  function clearBinding() {
+    if (!bindingContext) return;
+    if (!window.confirm("清空这个会话的全部绑定（含全绑定）？人员授权不受影响。")) return;
+    post("/api/chat-bindings/clear", bindingPayload({})).then(function () {
+      showNotice("已清空该会话的全部绑定。");
+      return reloadBindings(true);
+    }).catch(showError);
+  }
+
+  function openScopeAll() {
+    $("#scopeAllConfirm").checked = false;
+    $("#scopeAllDialog").showModal();
+  }
+
+  function submitScopeAll() {
+    if (!bindingContext) return;
+    if (!$("#scopeAllConfirm").checked) {
+      window.alert("请先勾选确认：这是内部管理群。");
+      return;
+    }
+    post("/api/chat-bindings/scope-all", bindingPayload({ confirm: true })).then(function () {
+      $("#scopeAllDialog").close();
+      showNotice("已设置全绑定（scope=all）。");
+      return reloadBindings(true);
+    }).catch(function (error) {
+      $("#scopeAllDialog").close();
+      showError(error);
+    });
+  }
+
   function ledgerTable(items) {
     if (!items.length) return el("div", { class: "empty", text: "没有匹配的任务" });
     var head = el("tr", null,
@@ -614,6 +808,7 @@ PAGE_HTML = """<!doctype html>
   function loadBoard() { return api("/api/board").then(renderBoard); }
   function loadTodo() { return api("/api/todo").then(renderTodo); }
   function loadHealth() { return api("/api/health").then(renderHealth); }
+  function loadBindings() { return api("/api/chat-bindings").then(renderBindings); }
 
   function loadLedger() {
     var params = new URLSearchParams();
@@ -645,6 +840,7 @@ PAGE_HTML = """<!doctype html>
     if (tab === "board") return loadBoard().catch(showError);
     if (tab === "todo") return loadTodo().catch(showError);
     if (tab === "ledger") return loadLedger().catch(showError);
+    if (tab === "bindings") return loadBindings().catch(showError);
     if (tab === "health") return loadHealth().catch(showError);
     if (tab === "audit") return loadAudit().catch(showError);
     return Promise.resolve();
@@ -758,6 +954,13 @@ PAGE_HTML = """<!doctype html>
       }).catch(showError);
     });
 
+    $("#bindingSave").addEventListener("click", saveBinding);
+    $("#bindingClear").addEventListener("click", clearBinding);
+    $("#bindingClose").addEventListener("click", function () { $("#bindingDialog").close(); });
+    $("#bindingScopeAll").addEventListener("click", openScopeAll);
+    $("#scopeAllCancel").addEventListener("click", function () { $("#scopeAllDialog").close(); });
+    $("#scopeAllSubmit").addEventListener("click", submitScopeAll);
+
     document.querySelectorAll("#tabs button").forEach(function (button) {
       button.addEventListener("click", function () {
         document.querySelectorAll("#tabs button").forEach(function (other) { other.classList.remove("active"); });
@@ -826,7 +1029,7 @@ PAGE_HTML = """<!doctype html>
     $("#login").classList.add("hidden");
     $("#app").classList.remove("hidden");
     $("#logout").classList.remove("hidden");
-    $("#who").textContent = "本机看板 · 只读 + 四个白名单动作";
+    $("#who").textContent = "本机看板 · 只读 + 四个白名单动作 + 会话绑定";
     return api("/api/meta").then(function (data) {
       meta = data;
       tab = "board";

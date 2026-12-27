@@ -1,4 +1,4 @@
-"""看板动作白名单（只有四个）。
+"""看板动作白名单（四个任务动作 + 会话绑定写操作）。
 
 | 动作 | 做什么 | 边界 |
 |---|---|---|
@@ -6,9 +6,11 @@
 | ``regenerate_short_link`` | 生成/替换 ``console_short_link`` 短链 | 只指向本机存档产物，旧链立即作废 |
 | ``reconcile_unknown`` | UNKNOWN → SUCCEEDED / FAILED_FINAL | 复用 ``InvoicePipeline.resolve_unknown``，必须写对账依据 |
 | ``backfill`` | 给 SUCCEEDED 且缺产物的任务补录 PDF/OFD/XML | 复用 ``ArchiveService``，单向状态，不覆盖已有产物 |
+| ``chat_binding_*`` | 维护群/单聊的可用主体范围 | 只写 ``chat_org_binding`` + 审计；不是人员授权 |
 
-刻意没有的能力：**任何直接改任务状态的入口**。除上面四个动作，看板只有 GET；
-写入一律经过既有状态机 / 存档服务 / 审计，不绕过触发器与契约校验。
+刻意没有的能力：**任何直接改任务状态的入口**。除上面四类任务动作，
+看板的写操作只有会话绑定；写入一律经过既有状态机 / 存档服务 / 绑定仓储 / 审计，
+不绕过触发器与契约校验。
 
 写连接按动作临时打开（``Database``），动作间用一把锁串行，
 看板写入因此不会和主业务进程抢同一个 sqlite 连接。
@@ -34,6 +36,7 @@ from app.errors import AppError
 from app.orchestrator.pipeline import InvoicePipeline
 from app.storage.db import Database
 from app.storage.repo_archive import ArchiveRepo
+from app.storage.repo_binding import ChatBindingRepo, normalize_target
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_ledger import LedgerRepo
 from app.storage.repo_org import OrgRepo
@@ -65,6 +68,7 @@ class ConsoleActions:
             orgs = OrgRepo()
             ledger = LedgerRepo()
             health = HealthRepo()
+            bindings = ChatBindingRepo()
             sm = StateMachine(db, tasks, ledger, self.clock)
             archive = ArchiveService(
                 db=db,
@@ -88,7 +92,14 @@ class ConsoleActions:
                 archive=archive,
             )
             yield SimpleNamespace(
-                db=db, tasks=tasks, ledger=ledger, sm=sm, pipeline=pipeline, archive=archive
+                db=db,
+                tasks=tasks,
+                ledger=ledger,
+                sm=sm,
+                pipeline=pipeline,
+                archive=archive,
+                orgs=orgs,
+                bindings=bindings,
             )
         finally:
             db.close()
@@ -386,6 +397,332 @@ class ConsoleActions:
             "task_id": task_id,
             "archive_state": result.archive_state,
             "objects": [dict(item) for item in result.objects],
+        }
+
+
+    # --- 5. 会话绑定（群 / 单聊 → 可用开票主体范围）--------------------------
+
+    def chat_binding_save(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        user_id: str | None,
+        org_ids: list[Any],
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """把勾选结果保存为该会话的生效绑定（差量增删，未勾选即解除）。"""
+        chat, user = normalize_target(chat_type, chat_id, user_id)
+        selected: list[str] = []
+        for raw in org_ids or []:
+            text = str(raw or "").strip()
+            if text and text not in selected:
+                selected.append(text)
+        if not selected:
+            raise AppError(
+                "CHAT_BIND_ORG_REQUIRED",
+                "请至少勾选一个开票主体；要全部解除请用「清空全部」",
+                doc_ref="S7",
+                exit_code=2,
+            )
+
+        tenant_id = self.settings.tenant_id
+        target = f"{chat_type}:{chat or user}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                for org_id in selected:
+                    org = stack.orgs.get_any(tx, tenant_id, org_id)
+                    if org is None:
+                        raise AppError(
+                            "ORG_NOT_FOUND", f"主体不存在：{org_id}", doc_ref="S7", exit_code=2
+                        )
+                    if org["status"] != "active":
+                        raise AppError(
+                            "ORG_INACTIVE",
+                            f"主体已停用，不能绑定：{org_id}",
+                            doc_ref="S7",
+                            exit_code=2,
+                        )
+                if chat_type == "group":
+                    all_row = stack.bindings.find_all(
+                        tx, tenant_id, chat_type="group", chat_id=chat, user_id=None
+                    )
+                    if all_row is not None and all_row["status"] == "active":
+                        raise AppError(
+                            "CHAT_BIND_SCOPE_CONFLICT",
+                            "该群已是全绑定（scope=all）；要改为按主体绑定，请先「清空全部」",
+                            doc_ref="S7",
+                        )
+                rows = stack.bindings.active(
+                    tx, tenant_id, chat_type=chat_type, chat_id=chat, user_id=user
+                )
+                existing = {str(row["org_id"]) for row in rows if row["scope"] == "org"}
+                added = [org_id for org_id in selected if org_id not in existing]
+                removed = sorted(existing - set(selected))
+                for org_id in added:
+                    stack.bindings.add_org(
+                        tx,
+                        tenant_id=tenant_id,
+                        chat_type=chat_type,
+                        chat_id=chat,
+                        user_id=user,
+                        org_id=org_id,
+                        created_by=actor,
+                        now=now,
+                    )
+                for org_id in removed:
+                    stack.bindings.remove_org(
+                        tx,
+                        tenant_id=tenant_id,
+                        chat_type=chat_type,
+                        chat_id=chat,
+                        user_id=user,
+                        org_id=org_id,
+                        removed_by=actor,
+                        now=now,
+                    )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_binding.save",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=target,
+                    detail={
+                        "chat_type": chat_type,
+                        "session_key": chat or user,
+                        "selected": selected,
+                        "added": added,
+                        "removed": removed,
+                        "ip": ip,
+                    },
+                )
+                saved = stack.bindings.list(
+                    tx,
+                    tenant_id,
+                    chat_type=chat_type,
+                    chat_id=chat or None,
+                    user_id=user or None,
+                )
+        return {
+            "chat_type": chat_type,
+            "chat_id": chat,
+            "user_id": user,
+            **self._binding_view(saved),
+        }
+
+    def chat_binding_remove(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        user_id: str | None,
+        org_id: str,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """解除单个主体绑定（逻辑停用，历史留痕保留）。"""
+        chat, user = normalize_target(chat_type, chat_id, user_id)
+        org = str(org_id or "").strip()
+        if not org:
+            raise AppError(
+                "CHAT_BIND_ORG_REQUIRED", "缺少要解除的 org_id", doc_ref="S7", exit_code=2
+            )
+        tenant_id = self.settings.tenant_id
+        target = f"{chat_type}:{chat or user}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                stack.bindings.remove_org(
+                    tx,
+                    tenant_id=tenant_id,
+                    chat_type=chat_type,
+                    chat_id=chat,
+                    user_id=user,
+                    org_id=org,
+                    removed_by=actor,
+                    now=now,
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_binding.remove",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=target,
+                    detail={
+                        "chat_type": chat_type,
+                        "session_key": chat or user,
+                        "org_id": org,
+                        "ip": ip,
+                    },
+                )
+                saved = stack.bindings.list(
+                    tx,
+                    tenant_id,
+                    chat_type=chat_type,
+                    chat_id=chat or None,
+                    user_id=user or None,
+                )
+        return {
+            "chat_type": chat_type,
+            "chat_id": chat,
+            "user_id": user,
+            **self._binding_view(saved),
+        }
+
+    def chat_binding_clear(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        user_id: str | None,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """清空该会话的全部绑定（含 scope=all 全绑定），全部走逻辑停用。"""
+        chat, user = normalize_target(chat_type, chat_id, user_id)
+        tenant_id = self.settings.tenant_id
+        target = f"{chat_type}:{chat or user}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                rows = stack.bindings.active(
+                    tx, tenant_id, chat_type=chat_type, chat_id=chat, user_id=user
+                )
+                removed_orgs: list[str] = []
+                removed_all = False
+                for row in rows:
+                    if row["scope"] == "all":
+                        stack.bindings.remove_all(
+                            tx, tenant_id=tenant_id, chat_id=chat, removed_by=actor, now=now
+                        )
+                        removed_all = True
+                    elif row["org_id"]:
+                        stack.bindings.remove_org(
+                            tx,
+                            tenant_id=tenant_id,
+                            chat_type=chat_type,
+                            chat_id=chat,
+                            user_id=user,
+                            org_id=str(row["org_id"]),
+                            removed_by=actor,
+                            now=now,
+                        )
+                        removed_orgs.append(str(row["org_id"]))
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_binding.clear",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=target,
+                    detail={
+                        "chat_type": chat_type,
+                        "session_key": chat or user,
+                        "removed_org_ids": removed_orgs,
+                        "removed_scope_all": removed_all,
+                        "ip": ip,
+                    },
+                )
+                saved = stack.bindings.list(
+                    tx,
+                    tenant_id,
+                    chat_type=chat_type,
+                    chat_id=chat or None,
+                    user_id=user or None,
+                )
+        return {
+            "chat_type": chat_type,
+            "chat_id": chat,
+            "user_id": user,
+            "removed_org_ids": removed_orgs,
+            "removed_scope_all": removed_all,
+            **self._binding_view(saved),
+        }
+
+    def chat_binding_scope_all(
+        self,
+        *,
+        chat_type: str,
+        chat_id: str | None,
+        confirm: bool,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """群聊显式全绑定；必须二次确认，且只允许群聊（内部管理群）。"""
+        if str(chat_type or "").strip() != "group":
+            raise AppError(
+                "CHAT_BIND_ALL_ONLY_GROUP",
+                "scope=all 只允许群聊（单聊必须绑定具体主体）",
+                doc_ref="S7",
+                exit_code=2,
+            )
+        if confirm is not True:
+            raise AppError(
+                "CHAT_BIND_ALL_REQUIRES_ADMIN_CONFIRM",
+                "全绑定只用于内部管理群：请勾选二次确认后再提交",
+                doc_ref="S7",
+                exit_code=2,
+            )
+        chat, _ = normalize_target("group", chat_id, None)
+        tenant_id = self.settings.tenant_id
+        target = f"group:{chat}"
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                row = stack.bindings.add_all(
+                    tx, tenant_id=tenant_id, chat_id=chat, created_by=actor, now=now
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.chat_binding.scope_all",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=target,
+                    detail={
+                        "scope": "all",
+                        "confirmed_internal_admin_group": True,
+                        "changed": bool(row.get("changed")),
+                        "ip": ip,
+                    },
+                )
+                saved = stack.bindings.list(
+                    tx, tenant_id, chat_type="group", chat_id=chat, user_id=None
+                )
+        return {
+            "chat_type": "group",
+            "chat_id": chat,
+            "user_id": "",
+            "changed": bool(row.get("changed")),
+            **self._binding_view(saved),
+        }
+
+    @staticmethod
+    def _binding_view(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+        all_scope = any(row["scope"] == "all" for row in rows)
+        return {
+            "scope": "all" if all_scope else ("org" if rows else "none"),
+            "bindings": [
+                {
+                    "org_id": str(row["org_id"]),
+                    "seller_name": str(row.get("seller_name") or "（主体已停用）"),
+                    "is_default": bool(row["is_default"]),
+                }
+                for row in rows
+                if row["scope"] == "org"
+            ],
         }
 
 

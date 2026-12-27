@@ -9,10 +9,11 @@
 | POST | ``/api/session`` | 公开（用一次性口令换 cookie） |
 | GET | ``/api/logout`` | 公开（清 cookie） |
 | GET | ``/s/<code>`` | 能力 URL（短链码本身即凭据，只在本机回环可达） |
-| GET | ``/api/{board,todo,tasks,tasks/<id>,health,audit,audit/actions,meta}`` | 需会话 |
+| GET | ``/api/{board,todo,tasks,tasks/<id>,health,audit,audit/actions,meta,chat-bindings}`` | 需会话 |
 | POST | ``/api/actions/{resend_pdf,regenerate_short_link,reconcile_unknown,backfill}`` | 需会话 |
+| POST | ``/api/chat-bindings/{save,remove,clear,scope-all}`` | 需会话 |
 
-**除四个动作外全部 GET**；未知路径 404，已知路径用错方法 405。
+**除四个任务动作与会话绑定写操作外全部 GET**；未知路径 404，已知路径用错方法 405。
 监听地址只接受 ``127.0.0.1`` / ``localhost``，``0.0.0.0`` 一律拒绝。
 
 日志只记来源 IP、方法、路径（不含 query）、状态与耗时，**不记口令、不记 cookie**。
@@ -62,6 +63,7 @@ GET_ROUTES = frozenset(
         "/api/audit",
         "/api/audit/actions",
         "/api/meta",
+        "/api/chat-bindings",
     }
 )
 ACTION_ROUTES = frozenset(
@@ -70,6 +72,15 @@ ACTION_ROUTES = frozenset(
         "/api/actions/regenerate_short_link",
         "/api/actions/reconcile_unknown",
         "/api/actions/backfill",
+    }
+)
+#: 会话绑定写操作：与四个白名单动作同等要求登录态、同源与审计。
+BINDING_ACTION_ROUTES = frozenset(
+    {
+        "/api/chat-bindings/save",
+        "/api/chat-bindings/remove",
+        "/api/chat-bindings/clear",
+        "/api/chat-bindings/scope-all",
     }
 )
 _TASK_DETAIL_RE = re.compile(r"/api/tasks/([^/]+)")
@@ -241,6 +252,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._method_not_allowed("GET")
             return self._serve_short_link(short.group(1))
 
+        if path in BINDING_ACTION_ROUTES:
+            if method != "POST":
+                return self._method_not_allowed("POST")
+            if not self._require_auth():
+                return
+            return self._run_binding_action(path)
+
         if path in ACTION_ROUTES:
             if method != "POST":
                 return self._method_not_allowed("POST")
@@ -349,6 +367,8 @@ class _Handler(BaseHTTPRequestHandler):
         reader = self.console.reader
         if path == "/api/meta":
             return self._send_json(reader.meta())
+        if path == "/api/chat-bindings":
+            return self._send_json(reader.chat_bindings())
         if path == "/api/board":
             return self._send_json(reader.board())
         if path == "/api/todo":
@@ -417,6 +437,59 @@ class _Handler(BaseHTTPRequestHandler):
                 for kind, data in artifacts_raw.items()
             }
             result = actions.backfill(task_id, artifacts, ip=ip)
+        else:                                                        # pragma: no cover - 路由已限定
+            return self._not_found()
+        return self._send_json({"ok": True, "result": result})
+
+    # --- POST 会话绑定 ------------------------------------------------------
+
+    def _run_binding_action(self, path: str) -> None:
+        if not self._origin_allowed():
+            return self._error(HTTPStatus.FORBIDDEN, "CONSOLE_ORIGIN_FORBIDDEN", "来源不被允许")
+        payload = self._read_json()
+        ip = self.client_address[0]
+        actions = self.console.actions
+
+        if path == "/api/chat-bindings/save":
+            org_ids = payload.get("org_ids")
+            if not isinstance(org_ids, list):
+                return self._error(
+                    HTTPStatus.BAD_REQUEST, "CONSOLE_BAD_REQUEST", "org_ids 必须是数组"
+                )
+            result = actions.chat_binding_save(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                user_id=payload.get("user_id"),
+                org_ids=org_ids,
+                ip=ip,
+            )
+        elif path == "/api/chat-bindings/remove":
+            org_id = payload.get("org_id")
+            if not isinstance(org_id, str) or not org_id.strip():
+                return self._error(
+                    HTTPStatus.BAD_REQUEST, "CONSOLE_BAD_REQUEST", "缺少 org_id"
+                )
+            result = actions.chat_binding_remove(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                user_id=payload.get("user_id"),
+                org_id=org_id.strip(),
+                ip=ip,
+            )
+        elif path == "/api/chat-bindings/clear":
+            result = actions.chat_binding_clear(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                user_id=payload.get("user_id"),
+                ip=ip,
+            )
+        elif path == "/api/chat-bindings/scope-all":
+            result = actions.chat_binding_scope_all(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                confirm=payload.get("confirm") is True,
+                ip=ip,
+            )
         else:                                                        # pragma: no cover - 路由已限定
             return self._not_found()
         return self._send_json({"ok": True, "result": result})
@@ -541,12 +614,20 @@ class ConsoleServer:
             "health_snapshot",
             "backup_run",
             "runtime_flag",
+            "msg_ledger",
         }
         missing = sorted(required - tables)
         if missing:
             raise AppError(
                 "CONSOLE_SCHEMA_OUTDATED",
                 "运行库缺少看板所需表：" + "、".join(missing) + "；先跑 python -m app.cli migrate",
+                doc_ref="§2.10",
+                exit_code=2,
+            )
+        if "chat_org_binding" not in tables:
+            raise AppError(
+                "CONSOLE_SCHEMA_OUTDATED",
+                "运行库缺少 chat_org_binding（迁移 0004）：先跑 python -m app.cli migrate",
                 doc_ref="§2.10",
                 exit_code=2,
             )

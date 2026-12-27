@@ -103,11 +103,21 @@ class OrgResolver:
             user_id=user_id,
         )
         if not rows:
+            # 用户侧只看到可操作的人话；错误码 CHAT_BIND_NONE 仍写台账，供排查。
+            if chat_type == "group":
+                message = (
+                    "这个群还没有绑定开票主体。请群管理员打开本机看板，"
+                    "在「会话绑定」里给这个群勾选可用的开票主体。"
+                )
+            else:
+                message = (
+                    "你还没有绑定开票主体。请打开本机看板，"
+                    "在「会话绑定」里为你勾选可用的开票主体。"
+                )
             return OrgResolution(
                 KIND_REJECT,
                 "CHAT_BIND_NONE",
-                "本会话尚未绑定开票主体（无绑定）。请管理员先用 bind-add 绑定；"
-                "系统不会回退到全部主体。",
+                message,
                 binding_count=0,
             )
 

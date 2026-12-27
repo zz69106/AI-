@@ -52,6 +52,16 @@ def _target(chat_type: str, chat_id: str | None, user_id: str | None) -> tuple[s
     return "", user
 
 
+def normalize_target(
+    chat_type: str, chat_id: str | None = None, user_id: str | None = None
+) -> tuple[str, str]:
+    """把两种形态归一成 ``(chat_id, user_id)``，非法组合直接拒绝。
+
+    看板写操作与 CLI 共用这一口径，避免"界面能存进去、解析读不出来"的漂移。
+    """
+    return _target(chat_type, chat_id, user_id)
+
+
 class ChatBindingRepo:
     # --- 读 -----------------------------------------------------------------
 

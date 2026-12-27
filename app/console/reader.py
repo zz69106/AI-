@@ -176,6 +176,119 @@ class ConsoleReader:
             "tenant_id": self.tenant_id,
         }
 
+    # --- 会话绑定 -----------------------------------------------------------
+
+    def chat_bindings(self) -> dict[str, Any]:
+        """看板「会话绑定」页：系统见过的会话 + 当前绑定 + 可选主体清单。
+
+        * 会话来自 ``msg_ledger``（群按 ``chat_id``、单聊按 ``user_id``），按最近活跃倒序；
+        * 绑定来自 ``chat_org_binding``（只读 active 行），名称取 ``org_catalog.seller_name``；
+        * **不返回税号**：``org_id`` 只作为前端勾选值，不展示；主体只显示企业名称。
+        """
+        with self._conn() as conn:
+            orgs = [
+                {"org_id": str(row["org_id"]), "seller_name": str(row["seller_name"])}
+                for row in conn.execute(
+                    "SELECT org_id, seller_name FROM org_catalog"
+                    " WHERE tenant_id = ? AND status = 'active'"
+                    " ORDER BY seller_name, org_id",
+                    (self.tenant_id,),
+                )
+            ]
+            sessions = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    WITH seen AS (
+                        SELECT chat_type,
+                               CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END AS session_key,
+                               chat_id, user_id, chat_name, user_name, received_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY chat_type,
+                                                CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END
+                                   ORDER BY received_at DESC, event_id DESC
+                               ) AS rn
+                          FROM msg_ledger
+                    )
+                    SELECT chat_type, session_key, chat_id, user_id, chat_name, user_name, received_at
+                      FROM seen
+                     WHERE rn = 1 AND session_key <> ''
+                     ORDER BY received_at DESC, session_key
+                    """
+                )
+            ]
+            binding_rows = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT b.chat_type, b.chat_id, b.user_id, b.scope, b.org_id, b.is_default,
+                           o.seller_name, o.status AS org_status
+                      FROM chat_org_binding b
+                      LEFT JOIN org_catalog o
+                             ON o.tenant_id = b.tenant_id AND o.org_id = b.org_id
+                     WHERE b.tenant_id = ? AND b.status = 'active'
+                     ORDER BY b.chat_type, b.chat_id, b.user_id, b.scope, b.org_id
+                    """,
+                    (self.tenant_id,),
+                )
+            ]
+
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in binding_rows:
+            key = (str(row["chat_type"]), str(row["chat_id"] or row["user_id"]))
+            bucket = grouped.setdefault(key, {"scope": "none", "bindings": []})
+            if row["scope"] == "all":
+                bucket["scope"] = "all"
+                continue
+            if bucket["scope"] != "all":
+                bucket["scope"] = "org"
+            bucket["bindings"].append(
+                {
+                    "org_id": str(row["org_id"]),
+                    "seller_name": str(row["seller_name"] or "（主体已停用）"),
+                    "is_default": bool(row["is_default"]),
+                }
+            )
+
+        items: list[dict[str, Any]] = []
+        for row in sessions:
+            chat_type = str(row["chat_type"])
+            key = (chat_type, str(row["session_key"]))
+            bucket = grouped.get(key) or {"scope": "none", "bindings": []}
+            if bucket["scope"] == "all":
+                label = "全绑定（本机构全部生效主体）"
+            elif bucket["bindings"]:
+                label = "、".join(item["seller_name"] for item in bucket["bindings"])
+            else:
+                label = "未绑定"
+            if chat_type == "group":
+                name = str(row["chat_name"] or f"群聊 {row['chat_id']}")
+            else:
+                name = str(row["user_name"] or f"单聊 {row['user_id']}")
+            items.append(
+                {
+                    "chat_type": chat_type,
+                    "chat_id": str(row["chat_id"] or ""),
+                    "user_id": str(row["user_id"] or ""),
+                    "session_key": key[1],
+                    "name": name,
+                    "last_active_at": row["received_at"],
+                    "scope": bucket["scope"],
+                    "bindings": bucket["bindings"],
+                    "bound_label": label,
+                }
+            )
+
+        return {
+            "now": iso(self.clock.now()),
+            "note": (
+                "会话绑定只是「这个群能用哪几家」，不等于给人授权；"
+                "人还得被授权才能开。"
+            ),
+            "sessions": items,
+            "orgs": orgs,
+        }
+
     # --- 任务看板 -----------------------------------------------------------
 
     def board(self) -> dict[str, Any]:

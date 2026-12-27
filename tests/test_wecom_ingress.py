@@ -107,7 +107,10 @@ def test_single_chat_empty_chatid_is_parsed_not_rejected(tmp_path):
         assert ledger["decision_code"] == "CHAT_BIND_NONE"
         assert ledger["idempotency_key"].startswith("ww-test-corp:FIXTURE_USER_LISI:")
         assert len(client.replies) == 1
-        assert "无绑定" in client.replies[0]["content"]
+        assert client.replies[0]["content"] == (
+            "你还没有绑定开票主体。请打开本机看板，"
+            "在「会话绑定」里为你勾选可用的开票主体。"
+        )
     finally:
         app.close()
 
