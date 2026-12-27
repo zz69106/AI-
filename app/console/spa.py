@@ -120,7 +120,8 @@ PAGE_HTML = """<!doctype html>
 
   <section id="login" class="card login hidden">
     <h2>输入启动时打印的一次性口令</h2>
-    <p class="muted small">口令打印在看板进程的控制台（stdout），只在本进程本次启动内有效；日志不记录口令。</p>
+    <p class="muted small">口令打印在看板进程的控制台（stdout），并同时保存到 <code>var\\console-token.txt</code>（每次启动覆盖，仅本机可读）。</p>
+    <p class="muted small" style="color: var(--warn)">不要在此窗口按 Ctrl+C 复制文字，用鼠标选中后点右键复制；Ctrl+C 会关闭看板进程，浏览器随后会报 “Failed to fetch”。</p>
     <form id="loginForm" class="row">
       <input id="token" type="password" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="一次性口令" autofocus>
       <button type="submit">登录</button>
@@ -275,6 +276,15 @@ PAGE_HTML = """<!doctype html>
     box.className = "notice" + (isError ? " error" : "");
   }
 
+  function friendlyError(error) {
+    var message = error && error.message ? String(error.message) : String(error || "");
+    // 看板进程被 Ctrl+C 杀掉或端口没起来时，fetch 只会给 TypeError: Failed to fetch。
+    if (/Failed to fetch|NetworkError|Load failed|Network request failed/i.test(message)) {
+      return "看板服务可能已停止，请重新运行 start-invoice.cmd 后刷新本页。";
+    }
+    return message || "未知错误";
+  }
+
   function api(path, options) {
     options = options || {};
     var init = { method: options.method || "GET", credentials: "same-origin", headers: {} };
@@ -282,7 +292,13 @@ PAGE_HTML = """<!doctype html>
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    return fetch(path, init).then(function (res) {
+    return fetch(path, init).catch(function (error) {
+      var offline = new Error(friendlyError(error));
+      offline.offline = true;
+      offline.status = 0;
+      offline.unauthorized = false;
+      throw offline;
+    }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
           var message = (data && data.error && data.error.message) || ("HTTP " + res.status);
@@ -848,6 +864,7 @@ PAGE_HTML = """<!doctype html>
 
   function showError(error) {
     if (error && error.unauthorized) return;
+    if (error && error.offline) { showNotice(error.message, true); return; }
     showNotice("加载失败：" + (error && error.message ? error.message : error), true);
   }
 

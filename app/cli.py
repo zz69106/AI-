@@ -10,6 +10,7 @@ import argparse
 import copy
 import json
 import logging
+import os
 import secrets
 import sys
 import unicodedata
@@ -22,6 +23,12 @@ from app.config.loader import load_config
 from app.config.secrets import EnvSecretProvider
 from app.config.signature import load_key_file, sign_file
 from app.console import DEFAULT_HOST, DEFAULT_PORT, ConsoleServer
+from app.console.startup import (
+    DEFAULT_TOKEN_FILE,
+    open_dashboard,
+    token_is_stale,
+    write_token_file,
+)
 from app.errors import AppError
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_reply import AibotReplySink
@@ -791,13 +798,30 @@ def cmd_serve_console(args: argparse.Namespace) -> int:
         print(f"启动失败：{exc}", file=sys.stderr)
         return exc.exit_code
 
+    token_path = Path(args.token_file or DEFAULT_TOKEN_FILE)
+    stale = token_is_stale(token_path)
+    try:
+        write_token_file(token_path, server.token.value, pid=os.getpid())
+    except OSError as exc:
+        print(f"警告：口令写入 {token_path} 失败：{exc}；请直接使用下方口令。", file=sys.stderr)
+
     print()
     print(f"看板地址：{server.base_url}/")
     print(f"一次性口令：{server.token.value}")
+    if stale:
+        print("已更新口令：上次看板进程已不在，旧口令已作废。")
+    print(f"口令已同时写入：{token_path}（覆盖写；仅本机可读）")
     print("口令只在本进程本次启动内有效；浏览器用口令换 HttpOnly + SameSite=Strict cookie。")
-    print("日志不记录口令与 cookie；看板只监听回环地址，按 Ctrl+C 停止。")
+    print("提示：不要在此窗口按 Ctrl+C 复制文字，用鼠标选中后点右键复制。")
+    print("      Ctrl+C 会中断看板进程，浏览器随后会报 “Failed to fetch”。")
+    print("      要停止看板请直接关闭本窗口；日志不记录口令与 cookie。")
     print()
     sys.stdout.flush()
+
+    if args.open_browser:
+        if not open_dashboard(f"{server.base_url}/"):
+            print("未能自动打开浏览器，请手动访问上面的看板地址。")
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1098,6 +1122,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="监听地址，只允许 127.0.0.1 / localhost（禁止 0.0.0.0）",
     )
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"默认 {DEFAULT_PORT}")
+    p.add_argument(
+        "--token-file",
+        default=DEFAULT_TOKEN_FILE,
+        help=f"口令落盘路径（默认 {DEFAULT_TOKEN_FILE}；覆盖写，仅本机可读）",
+    )
+    p.add_argument(
+        "--open-browser",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="启动成功后自动用默认浏览器打开看板（默认开启；用 --no-open-browser 关闭）",
+    )
     p.set_defaults(func=cmd_serve_console)
 
     return parser

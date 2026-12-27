@@ -36,9 +36,11 @@ python -m app.cli health --config var/dev.config.json --key-file var/dev.config.
 python -m app.cli lemon-health --config var/dev.config.json --key-file var/dev.config.key
 python scripts/s3_selftest.py                         # S3 自检（合成数据，独立目录）
 
-# 本机看板（独立进程，只绑 127.0.0.1；启动时会打印一次性口令）
+# 本机看板（独立进程，只绑 127.0.0.1；口令同时打印并写入 var/console-token.txt）
 python -m app.cli serve-console --config var/dev.config.json --key-file var/dev.config.key
-# 浏览器打开 http://127.0.0.1:8720/ 并粘贴口令
+# 启动后会自动用默认浏览器打开看板；不想自动打开就加 --no-open-browser
+# 终端里不要按 Ctrl+C 复制口令，用鼠标选中后点右键复制（Ctrl+C 会中断看板进程）
+# 口令同时写在 var/console-token.txt，每次启动覆盖、仅本机可读
 ```
 
 S4 的只读工具默认是 stub（`lemon.mode=stub`）。切真实现、只跑到草稿不提交的完整步骤见
