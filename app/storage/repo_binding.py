@@ -182,6 +182,39 @@ class ChatBindingRepo:
         ).fetchone()
         return None if row is None else dict(row)
 
+    def for_org(
+        self,
+        tx: sqlite3.Connection,
+        tenant_id: str,
+        org_id: str,
+        *,
+        include_disabled: bool = False,
+    ) -> list[dict[str, Any]]:
+        """某主体当前绑定的会话（单位库反向管理用，与 ``list`` 是同一张表）。"""
+        sql = (
+            "SELECT b.*, o.seller_name, o.status AS org_status"
+            " FROM chat_org_binding b"
+            " LEFT JOIN org_catalog o"
+            "        ON o.tenant_id = b.tenant_id AND o.org_id = b.org_id"
+            " WHERE b.tenant_id = ? AND b.org_id = ?"
+        )
+        params: list[Any] = [tenant_id, str(org_id or "").strip()]
+        if not include_disabled:
+            sql += " AND b.status = 'active'"
+        rows = tx.execute(sql + " ORDER BY b.chat_type, b.chat_id, b.user_id, b.id", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_active_for_org(self, tx: sqlite3.Connection, tenant_id: str, org_id: str) -> int:
+        """生效中的会话数（删除主体前的提示与二次确认都靠它）。"""
+        row = tx.execute(
+            """
+            SELECT COUNT(*) AS n FROM chat_org_binding
+             WHERE tenant_id = ? AND org_id = ? AND status = 'active'
+            """,
+            (tenant_id, str(org_id or "").strip()),
+        ).fetchone()
+        return int(row["n"] if row is not None else 0)
+
     # --- 写 -----------------------------------------------------------------
 
     def add_org(

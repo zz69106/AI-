@@ -87,8 +87,16 @@ class OrgRepo:
     def list(
         self, tx: sqlite3.Connection, tenant_id: str, *, include_inactive: bool = False
     ) -> list[dict[str, Any]]:
+        """主体清单。
+
+        ``password_cipher`` 只折算成 ``has_password``，密文本身不出仓储层——
+        CLI / 页面都不该拿到可以直接解密的材料。
+        """
         sql = (
-            "SELECT org_id, seller_name, seller_tax_no, status, default_invoice_type, updated_at "
+            "SELECT org_id, seller_name, seller_tax_no, status, enabled, default_invoice_type,"
+            " login_phone, updated_at,"
+            " CASE WHEN password_cipher IS NULL OR password_cipher = '' THEN 0 ELSE 1 END"
+            " AS has_password "
             "FROM org_catalog WHERE tenant_id = ?"
         )
         if not include_inactive:
@@ -114,13 +122,17 @@ class OrgRepo:
         seller_tax_no: str,
         default_invoice_type: str | None,
         now: str,
+        login_phone: str | None = None,
+        password_cipher: str | None = None,
     ) -> dict[str, Any]:
         """新增主体；返回落库行，并带 ``reactivated`` 标记。
 
         - 税号先规范化（去空白 / 转大写）再过 GB 32100 校验位：不合法直接拒绝；
         - 同税号已存在且 **active** → 拒绝（``ORG_TAX_NO_DUPLICATE``）；
         - 同税号已存在但 **inactive** → 视为同一企业重新接入：只把状态改回 active，
-          **复用原 org_id**（``org_id`` 不可变，不能也不该换号）。
+          **复用原 org_id**（``org_id`` 不可变，不能也不该换号）；
+        - ``login_phone`` / ``password_cipher`` 为 ``None`` 表示"不动原值"（CLI 旧调用），
+          传空串才是明确清空。
         """
         name = str(seller_name or "").strip()
         if not name:
@@ -149,13 +161,19 @@ class OrgRepo:
                     f"税号已存在：{existing['org_id']}（{existing['seller_name']}，状态 active），"
                     "拒绝重复添加；改名请走管理页",
                 )
+            assignments = ["seller_name = ?", "default_invoice_type = ?", "status = 'active'", "updated_at = ?"]
+            params: list[Any] = [name, invoice_type, now]
+            if login_phone is not None:
+                assignments.append("login_phone = ?")
+                params.append(str(login_phone).strip())
+            if password_cipher is not None:
+                assignments.append("password_cipher = ?")
+                params.append(str(password_cipher) or None)
+            params.extend([tenant_id, existing["org_id"]])
             tx.execute(
-                """
-                UPDATE org_catalog
-                   SET seller_name = ?, default_invoice_type = ?, status = 'active', updated_at = ?
-                 WHERE tenant_id = ? AND org_id = ?
-                """,
-                (name, invoice_type, now, tenant_id, existing["org_id"]),
+                f"UPDATE org_catalog SET {', '.join(assignments)} "
+                "WHERE tenant_id = ? AND org_id = ?",
+                params,
             )
             row = self.get_any(tx, tenant_id, existing["org_id"]) or {}
             return {**row, "reactivated": True}
@@ -164,13 +182,112 @@ class OrgRepo:
         tx.execute(
             """
             INSERT INTO org_catalog
-                (tenant_id, org_id, seller_name, seller_tax_no, default_invoice_type, status, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'active', ?)
+                (tenant_id, org_id, seller_name, seller_tax_no, default_invoice_type,
+                 login_phone, password_cipher, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
             """,
-            (tenant_id, org_id, name, tax_no, invoice_type, now),
+            (
+                tenant_id,
+                org_id,
+                name,
+                tax_no,
+                invoice_type,
+                str(login_phone or "").strip(),
+                str(password_cipher) if password_cipher else None,
+                now,
+            ),
         )
         row = self.get_any(tx, tenant_id, org_id) or {}
         return {**row, "reactivated": False}
+
+    def update_profile(
+        self,
+        tx: sqlite3.Connection,
+        *,
+        tenant_id: str,
+        org_id: str,
+        seller_name: str,
+        login_phone: str,
+        default_invoice_type: str | None,
+        now: str,
+    ) -> dict[str, Any]:
+        """改名称 / 登录手机号 / 默认票种；**税号与 org_id 不改**（两者是主体身份）。
+
+        税号改了就不再是同一家企业：历史任务读的是自己的销方快照，登记关系也会错位，
+        所以换企业只能"新增 + 停用旧的"。
+        """
+        name = str(seller_name or "").strip()
+        if not name:
+            raise AppError("ORG_NAME_REQUIRED", "主体名称不能为空", exit_code=2)
+        invoice_type = str(default_invoice_type or "").strip() or None
+        if invoice_type is not None and invoice_type not in INVOICE_TYPES:
+            raise AppError(
+                "ORG_INVOICE_TYPE_INVALID",
+                f"默认票种只支持 {'/'.join(INVOICE_TYPES)}，收到 {invoice_type!r}",
+                exit_code=2,
+            )
+        row = self.get_any(tx, tenant_id, org_id)
+        if row is None:
+            raise AppError("ORG_NOT_FOUND", f"主体不存在：{org_id}")
+        tx.execute(
+            """
+            UPDATE org_catalog
+               SET seller_name = ?, login_phone = ?, default_invoice_type = ?, updated_at = ?
+             WHERE tenant_id = ? AND org_id = ?
+            """,
+            (name, str(login_phone or "").strip(), invoice_type, now, tenant_id, org_id),
+        )
+        return self.get_any(tx, tenant_id, org_id) or {}
+
+    def set_password(
+        self,
+        tx: sqlite3.Connection,
+        *,
+        tenant_id: str,
+        org_id: str,
+        password_cipher: str | None,
+        now: str,
+    ) -> dict[str, Any]:
+        """只改密码密文；传 ``None`` / 空串表示清空（界面不提供清空入口）。"""
+        row = self.get_any(tx, tenant_id, org_id)
+        if row is None:
+            raise AppError("ORG_NOT_FOUND", f"主体不存在：{org_id}")
+        tx.execute(
+            "UPDATE org_catalog SET password_cipher = ?, updated_at = ? WHERE tenant_id = ? AND org_id = ?",
+            (str(password_cipher) if password_cipher else None, now, tenant_id, org_id),
+        )
+        return self.get_any(tx, tenant_id, org_id) or {}
+
+    def set_status(
+        self, tx: sqlite3.Connection, *, tenant_id: str, org_id: str, status: str, now: str
+    ) -> dict[str, Any]:
+        """启用 / 停用（幂等）；``status`` 只接受 active / inactive。"""
+        if status not in ("active", "inactive"):
+            raise AppError(
+                "ORG_STATUS_INVALID", f"状态只支持 active / inactive，收到 {status!r}", exit_code=2
+            )
+        row = self.get_any(tx, tenant_id, org_id)
+        if row is None:
+            raise AppError("ORG_NOT_FOUND", f"主体不存在：{org_id}")
+        if row["status"] == status:
+            return {**row, "changed": False}
+        tx.execute(
+            "UPDATE org_catalog SET status = ?, updated_at = ? WHERE tenant_id = ? AND org_id = ?",
+            (status, now, tenant_id, org_id),
+        )
+        return {**(self.get_any(tx, tenant_id, org_id) or {}), "changed": True}
+
+    def delete(self, tx: sqlite3.Connection, *, tenant_id: str, org_id: str) -> dict[str, Any]:
+        """物理删除主体登记（管理动作，不是业务停用）。
+
+        调用方必须先处理 ``chat_org_binding``：本方法只删 ``org_catalog`` 一行，
+        否则会留下指向不存在主体的生效绑定。历史任务不受影响——它们读自己的销方快照。
+        """
+        row = self.get_any(tx, tenant_id, org_id)
+        if row is None:
+            raise AppError("ORG_NOT_FOUND", f"主体不存在：{org_id}")
+        tx.execute("DELETE FROM org_catalog WHERE tenant_id = ? AND org_id = ?", (tenant_id, org_id))
+        return row
 
     def disable(
         self, tx: sqlite3.Connection, *, tenant_id: str, org_id: str, now: str

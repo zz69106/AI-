@@ -22,13 +22,16 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
+  + [0003_console.sql](app/storage/migrations/0003_console.sql)
+  + [0004_chat_binding.sql](app/storage/migrations/0004_chat_binding.sql)
+  + [0005_org_credentials.sql](app/storage/migrations/0005_org_credentials.sql)
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 288 passed
+python -m pytest -q tests                            # 318 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
@@ -37,6 +40,8 @@ python -m app.cli lemon-health --config var/dev.config.json --key-file var/dev.c
 python scripts/s3_selftest.py                         # S3 自检（合成数据，独立目录）
 
 # 本机看板（独立进程，只绑 127.0.0.1；口令同时打印并写入 var/console-token.txt）
+# 页面含：任务看板 / 待办 / 台账 / 单位库（单位↔会话双向绑定、密码密文存储）/
+#         会话绑定 / 备份健康 / 审计
 python -m app.cli serve-console --config var/dev.config.json --key-file var/dev.config.key
 # 启动后会自动用默认浏览器打开看板；不想自动打开就加 --no-open-browser
 # 终端里不要按 Ctrl+C 复制口令，用鼠标选中后点右键复制（Ctrl+C 会中断看板进程）

@@ -32,8 +32,10 @@ from app.adapters.lemon_stub import LemonStub
 from app.archive.service import ArchiveService
 from app.clock import Clock, iso, plus
 from app.domain.state_machine import StateMachine
+from app.domain.tax_no import normalize_tax_no
 from app.errors import AppError
 from app.orchestrator.pipeline import InvoicePipeline
+from app.security.local_secret import SecretCipher
 from app.storage.db import Database
 from app.storage.repo_archive import ArchiveRepo
 from app.storage.repo_binding import ChatBindingRepo, normalize_target
@@ -51,10 +53,20 @@ RESEND_QUEUE_TTL_HOURS = 24
 
 
 class ConsoleActions:
-    def __init__(self, *, db_path: Path, settings: Any, clock: Clock) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: Path,
+        settings: Any,
+        clock: Clock,
+        cipher: SecretCipher | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.settings = settings
         self.clock = clock
+        self.cipher = cipher or SecretCipher(
+            key_path=self.db_path.parent / "console-secret.key"
+        )
         self._lock = threading.Lock()
 
     # --- 装配 ---------------------------------------------------------------
@@ -723,6 +735,457 @@ class ConsoleActions:
                 for row in rows
                 if row["scope"] == "org"
             ],
+        }
+
+    # --- 6. 单位库（单位 ↔ 会话 双向管理）-------------------------------------
+
+    def describe_cipher(self) -> dict[str, Any]:
+        """密码加密方案说明（给页面展示；不含密钥内容与任何密码）。"""
+        return self.cipher.describe()
+
+    @staticmethod
+    def _org_view(row: Mapping[str, Any]) -> dict[str, Any]:
+        status = str(row.get("status") or "inactive")
+        return {
+            "org_id": str(row["org_id"]),
+            "seller_name": str(row.get("seller_name") or ""),
+            "seller_tax_no": str(row.get("seller_tax_no") or ""),
+            "login_phone": str(row.get("login_phone") or ""),
+            "default_invoice_type": row.get("default_invoice_type"),
+            "status": status,
+            "enabled": status == "active",
+            "has_password": bool(row.get("password_cipher")),
+            "updated_at": row.get("updated_at"),
+        }
+
+    @staticmethod
+    def _clean_org_text(value: Any, *, field: str, limit: int, required: bool = False) -> str:
+        text = str(value or "").strip()
+        if not text:
+            if required:
+                raise AppError(
+                    "ORG_FIELD_REQUIRED", f"{field}不能为空", doc_ref="单位库", exit_code=2
+                )
+            return ""
+        if len(text) > limit:
+            raise AppError(
+                "ORG_FIELD_TOO_LONG",
+                f"{field}超过 {limit} 个字符",
+                doc_ref="单位库",
+                exit_code=2,
+            )
+        return text
+
+    def org_save(
+        self,
+        *,
+        org_id: str | None,
+        seller_name: Any,
+        seller_tax_no: Any,
+        login_phone: Any,
+        password: Any,
+        default_invoice_type: Any,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """新增 / 编辑单位。
+
+        - 新增：税号必填且过 GB 32100 校验，``org_id`` 由税号后 6 位生成；
+        - 编辑：税号与 ``org_id`` 不可变（换企业请新增后停用旧的）；
+        - 密码：只有非空才重新加密落库，留空表示"不修改"；
+        - 审计只写 ``password_changed`` 布尔值，绝不写密码本身。
+        """
+        name = self._clean_org_text(seller_name, field="企业名称", limit=120, required=True)
+        phone = self._clean_org_text(login_phone, field="登录手机号", limit=32)
+        password_text = str(password or "")
+        if len(password_text) > 256:
+            raise AppError(
+                "ORG_FIELD_TOO_LONG", "密码超过 256 个字符", doc_ref="单位库", exit_code=2
+            )
+        target = str(org_id or "").strip()
+        cipher_text = self.cipher.encrypt(password_text) if password_text else None
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                if target:
+                    existing = stack.orgs.get_any(tx, self.settings.tenant_id, target)
+                    if existing is None:
+                        raise AppError(
+                            "ORG_NOT_FOUND",
+                            f"单位不存在：{target}",
+                            doc_ref="单位库",
+                            exit_code=4,
+                        )
+                    submitted_tax_no = normalize_tax_no(seller_tax_no)
+                    if submitted_tax_no and submitted_tax_no != existing["seller_tax_no"]:
+                        raise AppError(
+                            "ORG_TAX_NO_IMMUTABLE",
+                            "税号是主体唯一标识，不支持修改；换企业请新增单位后停用旧的",
+                            doc_ref="单位库",
+                            exit_code=2,
+                        )
+                    row = stack.orgs.update_profile(
+                        tx,
+                        tenant_id=self.settings.tenant_id,
+                        org_id=target,
+                        seller_name=name,
+                        login_phone=phone,
+                        default_invoice_type=str(default_invoice_type or "") or None,
+                        now=now,
+                    )
+                    if cipher_text:
+                        row = stack.orgs.set_password(
+                            tx,
+                            tenant_id=self.settings.tenant_id,
+                            org_id=target,
+                            password_cipher=cipher_text,
+                            now=now,
+                        )
+                    action = "console.org.update"
+                    detail = {
+                        "seller_name": name,
+                        "login_phone": phone,
+                        "password_changed": bool(cipher_text),
+                        "ip": ip,
+                    }
+                else:
+                    tax_no = self._clean_org_text(
+                        seller_tax_no, field="税号", limit=20, required=True
+                    )
+                    row = stack.orgs.add(
+                        tx,
+                        tenant_id=self.settings.tenant_id,
+                        seller_name=name,
+                        seller_tax_no=tax_no,
+                        default_invoice_type=str(default_invoice_type or "") or None,
+                        now=now,
+                        login_phone=phone,
+                        password_cipher=cipher_text,
+                    )
+                    action = "console.org.reactivate" if row.get("reactivated") else "console.org.add"
+                    detail = {
+                        "seller_name": name,
+                        "login_phone": phone,
+                        "password_changed": bool(cipher_text),
+                        "ip": ip,
+                    }
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action=action,
+                    outcome="ok",
+                    lane="system",
+                    object_type="org_catalog",
+                    object_id=str(row["org_id"]),
+                    detail=detail,
+                )
+        return self._org_view(row)
+
+    def org_set_status(
+        self,
+        *,
+        org_id: str,
+        status: str,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """启用 / 停用单位；停用不动绑定关系，重新启用后绑定仍然有效。"""
+        target = str(org_id or "").strip()
+        if not target:
+            raise AppError(
+                "ORG_ID_REQUIRED", "缺少 org_id", doc_ref="单位库", exit_code=2
+            )
+        wanted = str(status or "").strip()
+        if wanted not in ("active", "inactive"):
+            raise AppError(
+                "ORG_STATUS_INVALID",
+                f"状态只支持 active / inactive，收到 {status!r}",
+                doc_ref="单位库",
+                exit_code=2,
+            )
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                row = stack.orgs.set_status(
+                    tx,
+                    tenant_id=self.settings.tenant_id,
+                    org_id=target,
+                    status=wanted,
+                    now=now,
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.org.enable" if wanted == "active" else "console.org.disable",
+                    outcome="ok",
+                    lane="system",
+                    object_type="org_catalog",
+                    object_id=target,
+                    detail={"status": wanted, "changed": bool(row.get("changed")), "ip": ip},
+                )
+        return self._org_view(row)
+
+    def org_delete(
+        self,
+        *,
+        org_id: str,
+        confirm: bool,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """删除单位（物理删除登记行）。
+
+        仍有生效绑定时必须先二次确认：返回 409 ``ORG_HAS_BINDINGS``，文案就是
+        「该单位绑定了 N 个会话，确定删除？」；确认后把这些绑定逻辑停用再删行。
+        """
+        target = str(org_id or "").strip()
+        if not target:
+            raise AppError(
+                "ORG_ID_REQUIRED", "缺少 org_id", doc_ref="单位库", exit_code=2
+            )
+        now = self._now()
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                row = stack.orgs.get_any(tx, self.settings.tenant_id, target)
+                if row is None:
+                    raise AppError(
+                        "ORG_NOT_FOUND",
+                        f"单位不存在：{target}",
+                        doc_ref="单位库",
+                        exit_code=4,
+                    )
+                bound = stack.bindings.count_active_for_org(
+                    tx, self.settings.tenant_id, target
+                )
+                if bound and confirm is not True:
+                    raise AppError(
+                        "ORG_HAS_BINDINGS",
+                        f"该单位绑定了 {bound} 个会话，确定删除？",
+                        doc_ref="单位库",
+                        detail={"binding_count": bound, "org_id": target},
+                    )
+                rows = stack.bindings.for_org(
+                    tx, self.settings.tenant_id, target, include_disabled=False
+                )
+                for item in rows:
+                    stack.bindings.remove_org(
+                        tx,
+                        tenant_id=self.settings.tenant_id,
+                        chat_type=str(item["chat_type"]),
+                        chat_id=str(item["chat_id"] or "") or None,
+                        user_id=str(item["user_id"] or "") or None,
+                        org_id=target,
+                        removed_by=actor,
+                        now=now,
+                    )
+                deleted = stack.orgs.delete(
+                    tx, tenant_id=self.settings.tenant_id, org_id=target
+                )
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.org.delete",
+                    outcome="ok",
+                    lane="system",
+                    object_type="org_catalog",
+                    object_id=target,
+                    detail={
+                        "seller_name": str(deleted.get("seller_name") or ""),
+                        "disabled_bindings": len(rows),
+                        "ip": ip,
+                    },
+                )
+        return {
+            "org_id": target,
+            "deleted": True,
+            "disabled_bindings": len(rows),
+            "binding_count": bound,
+        }
+
+    def org_reveal_password(
+        self, *, org_id: str, actor: str = ARCHIVE_ACTOR, ip: str = ""
+    ) -> dict[str, Any]:
+        """显式解密一次密码（仅回环看板、仅登录态）。
+
+        解密失败是**明确的错误**（409 + 原因），不会返回空串；审计只记"查看过密码"。
+        """
+        target = str(org_id or "").strip()
+        if not target:
+            raise AppError(
+                "ORG_ID_REQUIRED", "缺少 org_id", doc_ref="单位库", exit_code=2
+            )
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                row = stack.orgs.get_any(tx, self.settings.tenant_id, target)
+                if row is None:
+                    raise AppError(
+                        "ORG_NOT_FOUND",
+                        f"单位不存在：{target}",
+                        doc_ref="单位库",
+                        exit_code=4,
+                    )
+                cipher_text = str(row.get("password_cipher") or "")
+            if not cipher_text:
+                raise AppError(
+                    "ORG_PASSWORD_EMPTY",
+                    "该单位还没有保存登录密码；点「编辑」设置后再显示。",
+                    doc_ref="单位库",
+                )
+            plaintext = self.cipher.decrypt(cipher_text)
+            now = self._now()
+            with stack.db.transaction() as tx:
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.org.password_view",
+                    outcome="ok",
+                    lane="system",
+                    object_type="org_catalog",
+                    object_id=target,
+                    detail={"ip": ip},
+                )
+        return {"org_id": target, "password": plaintext}
+
+    def org_bind_sessions(
+        self,
+        *,
+        org_id: str,
+        sessions: Any,
+        actor: str = ARCHIVE_ACTOR,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """单位库侧的「绑定会话」：一次勾多个群/单聊，差量增删。
+
+        与「会话绑定」页写同一张 ``chat_org_binding``：这里加上的绑定，去会话页
+        立刻能看到该单位；这里取消的，会话页同样消失。
+        """
+        target = str(org_id or "").strip()
+        if not target:
+            raise AppError(
+                "ORG_ID_REQUIRED", "缺少 org_id", doc_ref="单位库", exit_code=2
+            )
+        if not isinstance(sessions, list):
+            raise AppError(
+                "ORG_BAD_REQUEST", "sessions 必须是数组", doc_ref="单位库", exit_code=2
+            )
+        wanted: dict[tuple[str, str], dict[str, str]] = {}
+        for raw in sessions:
+            if not isinstance(raw, Mapping):
+                raise AppError(
+                    "ORG_BAD_REQUEST", "sessions 的每一项必须是对象", doc_ref="单位库", exit_code=2
+                )
+            chat_type = str(raw.get("chat_type") or "").strip()
+            chat, user = normalize_target(chat_type, raw.get("chat_id"), raw.get("user_id"))
+            key = (chat_type, chat or user)
+            wanted[key] = {
+                "chat_type": chat_type,
+                "chat_id": chat,
+                "user_id": user,
+                "label": f"{chat_type}:{chat or user}",
+            }
+
+        now = self._now()
+        added: list[str] = []
+        removed: list[str] = []
+        with self._lock, self._stack() as stack:
+            with stack.db.transaction() as tx:
+                org = stack.orgs.get_any(tx, self.settings.tenant_id, target)
+                if org is None:
+                    raise AppError(
+                        "ORG_NOT_FOUND",
+                        f"单位不存在：{target}",
+                        doc_ref="单位库",
+                        exit_code=4,
+                    )
+                if org["status"] != "active":
+                    raise AppError(
+                        "ORG_INACTIVE",
+                        "单位已停用，不能绑定会话；请先启用",
+                        doc_ref="单位库",
+                    )
+                for key, item in wanted.items():
+                    if key[0] != "group":
+                        continue
+                    all_row = stack.bindings.find_all(
+                        tx,
+                        self.settings.tenant_id,
+                        chat_type="group",
+                        chat_id=item["chat_id"],
+                        user_id=None,
+                    )
+                    if all_row is not None and all_row["status"] == "active":
+                        raise AppError(
+                            "CHAT_BIND_SCOPE_CONFLICT",
+                            f"群 {item['chat_id']} 已是全绑定，不能再单独绑定单位；"
+                            "请先到「会话绑定」清空该群的全绑定",
+                            doc_ref="单位库",
+                        )
+
+                existing_rows = stack.bindings.for_org(
+                    tx, self.settings.tenant_id, target, include_disabled=False
+                )
+                existing: dict[tuple[str, str], Mapping[str, Any]] = {}
+                for row in existing_rows:
+                    key = (
+                        str(row["chat_type"]),
+                        str(row["chat_id"] or row["user_id"]),
+                    )
+                    existing[key] = row
+
+                for key, item in wanted.items():
+                    if key in existing:
+                        continue
+                    stack.bindings.add_org(
+                        tx,
+                        tenant_id=self.settings.tenant_id,
+                        chat_type=item["chat_type"],
+                        chat_id=item["chat_id"] or None,
+                        user_id=item["user_id"] or None,
+                        org_id=target,
+                        created_by=actor,
+                        now=now,
+                    )
+                    added.append(item["label"])
+                for key, row in existing.items():
+                    if key in wanted:
+                        continue
+                    stack.bindings.remove_org(
+                        tx,
+                        tenant_id=self.settings.tenant_id,
+                        chat_type=str(row["chat_type"]),
+                        chat_id=str(row["chat_id"] or "") or None,
+                        user_id=str(row["user_id"] or "") or None,
+                        org_id=target,
+                        removed_by=actor,
+                        now=now,
+                    )
+                    removed.append(f"{row['chat_type']}:{row['chat_id'] or row['user_id']}")
+
+                stack.ledger.audit(
+                    tx,
+                    at=now,
+                    actor=actor,
+                    action="console.org.bind_sessions",
+                    outcome="ok",
+                    lane="system",
+                    object_type="chat_org_binding",
+                    object_id=target,
+                    detail={
+                        "org_id": target,
+                        "added": added,
+                        "removed": removed,
+                        "ip": ip,
+                    },
+                )
+        return {
+            "org_id": target,
+            "added": added,
+            "removed": removed,
+            "bound_count": len(wanted),
         }
 
 

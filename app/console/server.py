@@ -9,14 +9,16 @@
 | POST | ``/api/session`` | 公开（用一次性口令换 cookie） |
 | GET | ``/api/logout`` | 公开（清 cookie） |
 | GET | ``/s/<code>`` | 能力 URL（短链码本身即凭据，只在本机回环可达） |
-| GET | ``/api/{board,todo,tasks,tasks/<id>,health,audit,audit/actions,meta,chat-bindings}`` | 需会话 |
+| GET | ``/api/{board,todo,tasks,tasks/<id>,health,audit,audit/actions,meta,chat-bindings,orgs}`` | 需会话 |
 | POST | ``/api/actions/{resend_pdf,regenerate_short_link,reconcile_unknown,backfill}`` | 需会话 |
 | POST | ``/api/chat-bindings/{save,remove,clear,scope-all}`` | 需会话 |
+| POST | ``/api/orgs/{save,status,delete,bind-sessions,reveal-password}`` | 需会话 |
 
-**除四个任务动作与会话绑定写操作外全部 GET**；未知路径 404，已知路径用错方法 405。
+**除四个任务动作、会话绑定写操作与单位库写操作外全部 GET**；未知路径 404，已知路径用错方法 405。
 监听地址只接受 ``127.0.0.1`` / ``localhost``，``0.0.0.0`` 一律拒绝。
 
-日志只记来源 IP、方法、路径（不含 query）、状态与耗时，**不记口令、不记 cookie**。
+日志只记来源 IP、方法、路径（不含 query）、状态与耗时，**不记口令、不记 cookie、不记请求体**；
+单位密码只在 ``reveal-password`` 的响应体里出现一次，审计只记"查看过密码"。
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ GET_ROUTES = frozenset(
         "/api/audit/actions",
         "/api/meta",
         "/api/chat-bindings",
+        "/api/orgs",
     }
 )
 ACTION_ROUTES = frozenset(
@@ -81,6 +84,16 @@ BINDING_ACTION_ROUTES = frozenset(
         "/api/chat-bindings/remove",
         "/api/chat-bindings/clear",
         "/api/chat-bindings/scope-all",
+    }
+)
+#: 单位库写操作：同一套登录态 / 同源 JSON / 审计要求。
+ORG_ACTION_ROUTES = frozenset(
+    {
+        "/api/orgs/save",
+        "/api/orgs/status",
+        "/api/orgs/delete",
+        "/api/orgs/bind-sessions",
+        "/api/orgs/reveal-password",
     }
 )
 _TASK_DETAIL_RE = re.compile(r"/api/tasks/([^/]+)")
@@ -169,8 +182,18 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8", extra_headers)
 
-    def _error(self, status: int, code: str, message: str, extra: Mapping[str, str] | None = None) -> None:
-        self._send_json({"error": {"code": code, "message": message}}, status=status, extra_headers=extra)
+    def _error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        extra: Mapping[str, str] | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"code": code, "message": message}
+        if detail:
+            body["detail"] = dict(detail)
+        self._send_json({"error": body}, status=status, extra_headers=extra)
 
     def _not_found(self) -> None:
         self._error(HTTPStatus.NOT_FOUND, "CONSOLE_NOT_FOUND", "接口不存在")
@@ -208,7 +231,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._route(method, path)
         except AppError as exc:
-            self._error(_status_for(exc), exc.code, exc.message)
+            self._error(_status_for(exc), exc.code, exc.message, detail=exc.detail)
         except (BrokenPipeError, ConnectionResetError):
             raise
         except Exception:                                            # pragma: no cover - 兜底
@@ -258,6 +281,13 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._run_binding_action(path)
+
+        if path in ORG_ACTION_ROUTES:
+            if method != "POST":
+                return self._method_not_allowed("POST")
+            if not self._require_auth():
+                return
+            return self._run_org_action(path)
 
         if path in ACTION_ROUTES:
             if method != "POST":
@@ -369,6 +399,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(reader.meta())
         if path == "/api/chat-bindings":
             return self._send_json(reader.chat_bindings())
+        if path == "/api/orgs":
+            payload = reader.orgs()
+            payload["crypto"] = self.console.actions.describe_cipher()
+            return self._send_json(payload)
         if path == "/api/board":
             return self._send_json(reader.board())
         if path == "/api/todo":
@@ -488,6 +522,52 @@ class _Handler(BaseHTTPRequestHandler):
                 chat_type=str(payload.get("chat_type") or ""),
                 chat_id=payload.get("chat_id"),
                 confirm=payload.get("confirm") is True,
+                ip=ip,
+            )
+        else:                                                        # pragma: no cover - 路由已限定
+            return self._not_found()
+        return self._send_json({"ok": True, "result": result})
+
+    # --- POST 单位库 --------------------------------------------------------
+
+    def _run_org_action(self, path: str) -> None:
+        if not self._origin_allowed():
+            return self._error(HTTPStatus.FORBIDDEN, "CONSOLE_ORIGIN_FORBIDDEN", "来源不被允许")
+        payload = self._read_json()
+        ip = self.client_address[0]
+        actions = self.console.actions
+
+        if path == "/api/orgs/save":
+            result = actions.org_save(
+                org_id=payload.get("org_id"),
+                seller_name=payload.get("seller_name"),
+                seller_tax_no=payload.get("seller_tax_no"),
+                login_phone=payload.get("login_phone"),
+                password=payload.get("password"),
+                default_invoice_type=payload.get("default_invoice_type"),
+                ip=ip,
+            )
+        elif path == "/api/orgs/status":
+            result = actions.org_set_status(
+                org_id=payload.get("org_id"),
+                status=payload.get("status"),
+                ip=ip,
+            )
+        elif path == "/api/orgs/delete":
+            result = actions.org_delete(
+                org_id=payload.get("org_id"),
+                confirm=payload.get("confirm") is True,
+                ip=ip,
+            )
+        elif path == "/api/orgs/bind-sessions":
+            result = actions.org_bind_sessions(
+                org_id=payload.get("org_id"),
+                sessions=payload.get("sessions"),
+                ip=ip,
+            )
+        elif path == "/api/orgs/reveal-password":
+            result = actions.org_reveal_password(
+                org_id=payload.get("org_id"),
                 ip=ip,
             )
         else:                                                        # pragma: no cover - 路由已限定
@@ -635,6 +715,17 @@ class ConsoleServer:
             raise AppError(
                 "CONSOLE_SCHEMA_OUTDATED",
                 "运行库缺少 console_short_link（迁移 0003）：先跑 python -m app.cli migrate",
+                doc_ref="§2.10",
+                exit_code=2,
+            )
+        org_columns = self.reader.table_columns("org_catalog")
+        missing_org = sorted({"login_phone", "password_cipher", "enabled"} - org_columns)
+        if missing_org:
+            raise AppError(
+                "CONSOLE_SCHEMA_OUTDATED",
+                "运行库 org_catalog 缺少单位库字段（"
+                + "、".join(missing_org)
+                + "，迁移 0005）：先跑 python -m app.cli migrate",
                 doc_ref="§2.10",
                 exit_code=2,
             )

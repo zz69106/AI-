@@ -96,6 +96,14 @@ PAGE_HTML = """<!doctype html>
   .alert.block { border-color: var(--bad); background: #fff5f5; }
   .notice { margin: 0 0 12px; padding: 8px 12px; border-radius: 8px; background: var(--accent-weak); color: #1e3a8a; }
   .notice.error { background: #fdecec; color: var(--bad); }
+  .notice.warn { background: #fff7ed; color: #9a3412; }
+  .mono {
+    font-family: "Cascadia Mono", "Consolas", "SFMono-Regular", Menlo, monospace;
+    font-size: 12.5px; letter-spacing: .2px;
+  }
+  .secret-cell { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  button.link.danger { color: var(--bad); }
+  .session-pick { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; padding-right: 4px; }
   dialog { border: 0; border-radius: 12px; padding: 0; box-shadow: 0 20px 50px rgba(0,0,0,.25); max-width: 560px; width: 92vw; }
   dialog::backdrop { background: rgba(15,23,42,.45); }
   dialog .dlg-body { padding: 16px; }
@@ -134,6 +142,7 @@ PAGE_HTML = """<!doctype html>
       <button data-tab="board" class="active">任务看板</button>
       <button data-tab="todo">待办队列</button>
       <button data-tab="ledger">台账</button>
+      <button data-tab="orgs">单位库</button>
       <button data-tab="bindings">会话绑定</button>
       <button data-tab="health">备份健康</button>
       <button data-tab="audit">审计查询</button>
@@ -216,6 +225,59 @@ PAGE_HTML = """<!doctype html>
   </div>
 </dialog>
 
+<dialog id="orgDialog">
+  <div class="dlg-body">
+    <h2 id="orgDialogTitle">新增单位</h2>
+    <p class="muted small" id="orgDialogHint"></p>
+    <div class="field">
+      <label for="orgName">企业名称</label>
+      <input id="orgName" maxlength="120" placeholder="营业执照上的企业全称">
+    </div>
+    <div class="field">
+      <label for="orgTaxNo">统一社会信用代码 / 税号</label>
+      <input id="orgTaxNo" class="mono" maxlength="20" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="18 位统一社会信用代码">
+    </div>
+    <div class="field">
+      <label for="orgPhone">登录手机号</label>
+      <input id="orgPhone" inputmode="tel" maxlength="32" placeholder="登录柠檬云 / 电子税务局的手机号">
+    </div>
+    <div class="field">
+      <label for="orgPassword">登录密码</label>
+      <input id="orgPassword" type="password" maxlength="256" autocomplete="new-password" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="orgDefaultType">默认票种</label>
+      <select id="orgDefaultType">
+        <option value="">不指定（按任务）</option>
+        <option value="数电普票">数电普票</option>
+        <option value="数电专票">数电专票</option>
+      </select>
+    </div>
+    <p class="muted small" id="orgCryptoNote"></p>
+    <p class="muted small">密码只存密文；审计只记「修改了密码」，不记内容。编辑时税号不可改。</p>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" id="orgCancel" class="ghost dark">取消</button>
+    <button type="button" id="orgSave">保存</button>
+  </div>
+</dialog>
+
+<dialog id="orgSessionsDialog">
+  <div class="dlg-body">
+    <h2>绑定会话</h2>
+    <p class="muted small" id="orgSessionsTarget"></p>
+    <div class="field">
+      <label>勾选这个单位可以被哪些群 / 单聊使用（可多选；取消勾选并保存即解绑）</label>
+      <div id="orgSessionsList" class="session-pick"></div>
+    </div>
+    <p class="muted small" id="orgSessionsHint">与「会话绑定」页写同一张表：这里保存后，去会话页刷新即可看到该单位。</p>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" id="orgSessionsClose" class="ghost dark">取消</button>
+    <button type="button" id="orgSessionsSave">保存</button>
+  </div>
+</dialog>
+
 <dialog id="scopeAllDialog">
   <div class="dlg-body">
     <h2>全绑定（scope=all）二次确认</h2>
@@ -240,6 +302,9 @@ PAGE_HTML = """<!doctype html>
   var pendingTaskId = null;
   var bindingsData = null;
   var bindingContext = null;
+  var orgsData = null;
+  var orgEditing = null;
+  var orgContext = null;
   var filters = {
     ledger: { state: "", since: "", until: "", limit: "50" },
     audit: { taskId: "", action: "", since: "", until: "", limit: "100" }
@@ -487,6 +552,211 @@ PAGE_HTML = """<!doctype html>
     tick();
   }
 
+  function renderOrgs(data) {
+    orgsData = data;
+    var view = $("#view");
+    view.innerHTML = "";
+    view.appendChild(el("div", { class: "row", style: "margin-bottom:12px" },
+      el("h2", { text: "单位库" }),
+      el("span", { class: "muted small", text: "单位 ↔ 会话双向管理；两边写同一张绑定表" }),
+      el("span", { class: "grow" }),
+      el("button", { text: "新增单位", onclick: function () { openOrgDialog(null); } })
+    ));
+    view.appendChild(el("div", { class: "notice", text: data.note }));
+    if (data.crypto) {
+      var cryptoClass = data.crypto.dpapi ? "muted small" : "notice warn";
+      view.appendChild(el("div", { class: cryptoClass, text: data.crypto.note }));
+    }
+    if (!data.orgs.length) {
+      view.appendChild(el("div", { class: "empty", text: "还没有单位；点右上角「新增单位」把第一家企业接进来。" }));
+      return;
+    }
+
+    var head = el("tr", null, ["企业名称", "税号", "登录手机号", "密码", "已绑定的会话", "状态", "操作"].map(function (text) {
+      return el("th", { text: text });
+    }));
+    var body = el("tbody");
+    data.orgs.forEach(function (org) {
+      var pwdCell = el("td");
+      if (org.has_password) {
+        var shown = false;
+        var pwdText = el("span", { class: "mono", text: "••••••" });
+        var toggle = el("button", {
+          class: "link",
+          text: "显示",
+          onclick: function () {
+            if (shown) {
+              pwdText.textContent = "••••••";
+              toggle.textContent = "显示";
+              shown = false;
+              return;
+            }
+            post("/api/orgs/reveal-password", { org_id: org.org_id }).then(function (res) {
+              pwdText.textContent = res.result.password;
+              toggle.textContent = "隐藏";
+              shown = true;
+            }).catch(function (error) {
+              pwdText.textContent = "••••••";
+              toggle.textContent = "显示";
+              shown = false;
+              showNotice((error && error.message) || "密码解密失败", true);
+            });
+          }
+        });
+        pwdCell.appendChild(el("span", { class: "secret-cell" }, pwdText, toggle));
+      } else {
+        pwdCell.appendChild(el("span", { class: "muted small", text: "未设置" }));
+      }
+
+      var boundNames = (org.bound_sessions || []).map(function (session) { return session.name; });
+      var ops = el("td", { class: "row" },
+        el("button", { class: "link", text: "编辑", onclick: function () { openOrgDialog(org); } }),
+        el("button", { class: "link", text: "绑定会话", onclick: function () { openOrgSessions(org); } }),
+        el("button", {
+          class: "link",
+          text: org.enabled ? "停用" : "启用",
+          onclick: function () { toggleOrgStatus(org); }
+        }),
+        el("button", { class: "link danger", text: "删除", onclick: function () { deleteOrg(org); } })
+      );
+      body.appendChild(el("tr", null,
+        el("td", null, el("strong", { text: org.seller_name })),
+        el("td", null, el("span", { class: "mono", text: org.seller_tax_no })),
+        el("td", null, el("span", { class: "mono", text: org.login_phone || "—" })),
+        pwdCell,
+        el("td", null, el("span", {
+          class: boundNames.length ? "" : "muted small",
+          text: boundNames.length ? boundNames.join("、") : "未绑定",
+          title: boundNames.length ? (org.bound_sessions || []).map(function (session) {
+            return session.name + "（" + (session.chat_type === "group" ? "群" : "单聊") + "）";
+          }).join("、") : ""
+        })),
+        el("td", null, el("span", {
+          class: "badge " + (org.enabled ? "ok" : "bad"),
+          text: org.enabled ? "启用" : "停用"
+        })),
+        ops
+      ));
+    });
+    view.appendChild(el("table", null, el("thead", null, head), body));
+  }
+
+  function openOrgDialog(org) {
+    orgEditing = org || null;
+    $("#orgDialogTitle").textContent = org ? "编辑单位" : "新增单位";
+    $("#orgDialogHint").textContent = org
+      ? "税号与 org_id 写入后不可变；密码留空表示不修改。"
+      : "税号会过 GB 32100 校验位；密码只存密文。";
+    $("#orgName").value = org ? org.seller_name : "";
+    $("#orgTaxNo").value = org ? org.seller_tax_no : "";
+    $("#orgTaxNo").disabled = !!org;
+    $("#orgPhone").value = org ? org.login_phone : "";
+    $("#orgPassword").value = "";
+    $("#orgPassword").placeholder = org && org.has_password
+      ? "留空表示不修改（已有密码）"
+      : "可留空，稍后再设置";
+    $("#orgDefaultType").value = org && org.default_invoice_type ? org.default_invoice_type : "";
+    $("#orgCryptoNote").textContent = orgsData && orgsData.crypto ? orgsData.crypto.note : "";
+    $("#orgDialog").showModal();
+  }
+
+  function saveOrg() {
+    var org = orgEditing;
+    var payload = {
+      org_id: org ? org.org_id : "",
+      seller_name: $("#orgName").value.trim(),
+      seller_tax_no: org ? org.seller_tax_no : $("#orgTaxNo").value.trim(),
+      login_phone: $("#orgPhone").value.trim(),
+      password: $("#orgPassword").value,
+      default_invoice_type: $("#orgDefaultType").value
+    };
+    if (!payload.seller_name) { window.alert("企业名称不能为空"); return; }
+    if (!org && !payload.seller_tax_no) { window.alert("新增单位必须填税号"); return; }
+    post("/api/orgs/save", payload).then(function (res) {
+      $("#orgDialog").close();
+      showNotice((org ? "已保存单位：" : "已新增单位：") + res.result.seller_name +
+        (payload.password ? "（密码已加密保存）" : ""));
+      loadOrgs();
+    }).catch(showError);
+  }
+
+  function toggleOrgStatus(org) {
+    var disabling = !!org.enabled;
+    var next = disabling ? "inactive" : "active";
+    var word = disabling ? "停用" : "启用";
+    var extra = disabling ? "停用后聊天侧不能再选它，已有绑定关系会保留。" : "启用后原绑定关系立即恢复可用。";
+    if (!window.confirm("确定" + word + "「" + org.seller_name + "」？" + extra)) return;
+    post("/api/orgs/status", { org_id: org.org_id, status: next }).then(function () {
+      showNotice("已" + word + "：" + org.seller_name);
+      loadOrgs();
+    }).catch(showError);
+  }
+
+  function deleteOrg(org) {
+    var count = org.bound_count || 0;
+    var prompt = count
+      ? "该单位绑定了 " + count + " 个会话，确定删除？"
+      : "确定删除单位「" + org.seller_name + "」？删除后不可恢复。";
+    if (!window.confirm(prompt)) return;
+    post("/api/orgs/delete", { org_id: org.org_id, confirm: true }).then(function (res) {
+      showNotice("已删除单位：" + org.seller_name +
+        (res.result.disabled_bindings ? "（同时解除 " + res.result.disabled_bindings + " 个会话绑定）" : ""));
+      loadOrgs();
+    }).catch(showError);
+  }
+
+  function openOrgSessions(org) {
+    orgContext = org;
+    $("#orgSessionsTarget").textContent = "单位：" + org.seller_name;
+    var box = $("#orgSessionsList");
+    box.innerHTML = "";
+    var sessions = (orgsData && orgsData.sessions) || [];
+    if (!sessions.length) {
+      box.appendChild(el("div", { class: "empty", text: "系统还没有见过任何会话；先在群里或单聊发一条消息。" }));
+    }
+    sessions.forEach(function (session) {
+      var bound = (session.bindings || []).some(function (item) { return item.org_id === org.org_id; });
+      var input = el("input", { type: "checkbox" });
+      input.checked = bound;
+      input.setAttribute("data-chat-type", session.chat_type);
+      input.setAttribute("data-chat-id", session.chat_type === "group" ? (session.chat_id || "") : "");
+      input.setAttribute("data-user-id", session.chat_type === "single" ? (session.user_id || "") : "");
+      if (session.scope === "all") input.disabled = true;
+      box.appendChild(el("label", { class: "row", style: "align-items:flex-start;gap:8px" },
+        input,
+        el("span", { class: "row" },
+          el("span", { text: session.name }),
+          el("span", { class: "badge", text: session.chat_type === "group" ? "群" : "单聊" }),
+          session.scope === "all" ? el("span", { class: "badge required", text: "全绑定（不可单独绑定）" }) : null
+        )
+      ));
+    });
+    $("#orgSessionsDialog").showModal();
+  }
+
+  function saveOrgSessions() {
+    if (!orgContext) return;
+    var sessions = [];
+    document.querySelectorAll("#orgSessionsList input[type=checkbox]").forEach(function (input) {
+      if (!input.checked) return;
+      sessions.push({
+        chat_type: input.getAttribute("data-chat-type"),
+        chat_id: input.getAttribute("data-chat-id"),
+        user_id: input.getAttribute("data-user-id")
+      });
+    });
+    post("/api/orgs/bind-sessions", { org_id: orgContext.org_id, sessions: sessions }).then(function (res) {
+      $("#orgSessionsDialog").close();
+      var parts = [];
+      if (res.result.added.length) parts.push("新增 " + res.result.added.length + " 个");
+      if (res.result.removed.length) parts.push("解除 " + res.result.removed.length + " 个");
+      showNotice("已保存「" + orgContext.seller_name + "」的会话绑定" +
+        (parts.length ? "（" + parts.join("，") + "）" : "") +
+        "；去「会话绑定」页刷新即可看到一致结果。");
+      loadOrgs();
+    }).catch(showError);
+  }
+
   function renderBindings(data) {
     bindingsData = data;
     var view = $("#view");
@@ -500,7 +770,7 @@ PAGE_HTML = """<!doctype html>
       view.appendChild(el("div", { class: "empty", text: "系统还没有见过任何会话；等群里或单聊有人说话后再来看。" }));
       return;
     }
-    var head = el("tr", null, ["会话", "类型", "最近活跃", "当前绑定的主体", "操作"].map(function (text) {
+    var head = el("tr", null, ["会话", "类型", "最近活跃", "已绑定单位", "操作"].map(function (text) {
       return el("th", { text: text });
     }));
     var body = el("tbody");
@@ -825,6 +1095,7 @@ PAGE_HTML = """<!doctype html>
   function loadTodo() { return api("/api/todo").then(renderTodo); }
   function loadHealth() { return api("/api/health").then(renderHealth); }
   function loadBindings() { return api("/api/chat-bindings").then(renderBindings); }
+  function loadOrgs() { return api("/api/orgs").then(renderOrgs); }
 
   function loadLedger() {
     var params = new URLSearchParams();
@@ -856,6 +1127,7 @@ PAGE_HTML = """<!doctype html>
     if (tab === "board") return loadBoard().catch(showError);
     if (tab === "todo") return loadTodo().catch(showError);
     if (tab === "ledger") return loadLedger().catch(showError);
+    if (tab === "orgs") return loadOrgs().catch(showError);
     if (tab === "bindings") return loadBindings().catch(showError);
     if (tab === "health") return loadHealth().catch(showError);
     if (tab === "audit") return loadAudit().catch(showError);
@@ -978,6 +1250,11 @@ PAGE_HTML = """<!doctype html>
     $("#scopeAllCancel").addEventListener("click", function () { $("#scopeAllDialog").close(); });
     $("#scopeAllSubmit").addEventListener("click", submitScopeAll);
 
+    $("#orgSave").addEventListener("click", saveOrg);
+    $("#orgCancel").addEventListener("click", function () { $("#orgDialog").close(); });
+    $("#orgSessionsSave").addEventListener("click", saveOrgSessions);
+    $("#orgSessionsClose").addEventListener("click", function () { $("#orgSessionsDialog").close(); });
+
     document.querySelectorAll("#tabs button").forEach(function (button) {
       button.addEventListener("click", function () {
         document.querySelectorAll("#tabs button").forEach(function (other) { other.classList.remove("active"); });
@@ -1046,7 +1323,7 @@ PAGE_HTML = """<!doctype html>
     $("#login").classList.add("hidden");
     $("#app").classList.remove("hidden");
     $("#logout").classList.remove("hidden");
-    $("#who").textContent = "本机看板 · 只读 + 四个白名单动作 + 会话绑定";
+    $("#who").textContent = "本机看板 · 只读 + 白名单动作 + 单位库/会话绑定";
     return api("/api/meta").then(function (data) {
       meta = data;
       tab = "board";
@@ -1056,7 +1333,10 @@ PAGE_HTML = """<!doctype html>
       loadTab();
       clearInterval(window.__consoleTimer);
       clearInterval(window.__tickTimer);
-      window.__consoleTimer = setInterval(function () { loadTab(); }, 15000);
+      window.__consoleTimer = setInterval(function () {
+        // 单位库有「显示密码」的内存态：自动刷新会把已解密的明文重新打码，故该页只手动刷新。
+        if (tab !== "orgs") loadTab();
+      }, 15000);
       window.__tickTimer = setInterval(tick, 1000);
     }).catch(function (error) {
       if (error && error.unauthorized) {

@@ -82,6 +82,28 @@ def _mask_tax_no(value: str | None) -> str:
     return f"{text[:4]}{'*' * (len(text) - 8)}{text[-4:]}"
 
 
+def _tail6(value: Any) -> str:
+    text = str(value or "").strip()
+    return text[-6:] if len(text) >= 6 else text
+
+
+def _session_name(chat_type: str, chat_id: Any, user_id: Any, chat_name: Any, user_name: Any) -> str:
+    """会话展示名：有名字用名字，没名字给「未命名群 · 尾号 XXXXXX」。
+
+    企微的单聊/群都可能拿不到名称（机器人没被授权读取群资料），此时用尾号
+    让人能对上群，而不是显示一串内部 id。
+    """
+    if chat_type == "group":
+        name = str(chat_name or "").strip()
+        if name:
+            return name
+        return f"未命名群 · 尾号 {_tail6(chat_id)}"
+    name = str(user_name or "").strip()
+    if name:
+        return name
+    return f"未命名单聊 · 尾号 {_tail6(user_id)}"
+
+
 def _loads(raw: Any) -> Any:
     if raw in (None, ""):
         return None
@@ -152,6 +174,16 @@ class ConsoleReader:
             return {
                 str(row["name"])
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+
+    def table_columns(self, table: str) -> set[str]:
+        """列名（含生成列）：``table_info`` 不返回 VIRTUAL 生成列，这里用 ``table_xinfo``。"""
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table or "")):
+            raise ValueError(f"非法表名：{table!r}")
+        with self._conn() as conn:
+            return {
+                str(row["name"])
+                for row in conn.execute(f"PRAGMA table_xinfo({table})")
             }
 
     def meta(self) -> dict[str, Any]:
@@ -262,9 +294,13 @@ class ConsoleReader:
             else:
                 label = "未绑定"
             if chat_type == "group":
-                name = str(row["chat_name"] or f"群聊 {row['chat_id']}")
+                name = _session_name(
+                    "group", row["chat_id"], "", row["chat_name"], ""
+                )
             else:
-                name = str(row["user_name"] or f"单聊 {row['user_id']}")
+                name = _session_name(
+                    "single", "", row["user_id"], "", row["user_name"]
+                )
             items.append(
                 {
                     "chat_type": chat_type,
@@ -287,6 +323,77 @@ class ConsoleReader:
             ),
             "sessions": items,
             "orgs": orgs,
+        }
+
+    # --- 单位库（单位 ↔ 会话 双向管理）---------------------------------------
+
+    def orgs(self) -> dict[str, Any]:
+        """「单位库」页：单位全量（含停用）+ 会话清单 + 已绑定会话。
+
+        * 税号 / 登录手机号**返回明文**（用户明确要求，且只在本机回环看板可见）；
+        * 密码只返回 ``has_password``，密文不出服务端；点「显示」才走单独的解密接口；
+        * 每个单位的 ``bound_sessions`` 与「会话绑定」页读的是同一张
+          ``chat_org_binding``，所以任一侧改完，另一侧刷新即一致。
+        """
+        session_view = self.chat_bindings()
+        sessions = session_view["sessions"]
+        with self._conn() as conn:
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT org_id, seller_name, seller_tax_no, login_phone,
+                           default_invoice_type, status, enabled, updated_at,
+                           CASE WHEN password_cipher IS NULL OR password_cipher = ''
+                                THEN 0 ELSE 1 END AS has_password
+                      FROM org_catalog
+                     WHERE tenant_id = ?
+                     ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,
+                              seller_name, org_id
+                    """,
+                    (self.tenant_id,),
+                )
+            ]
+
+        for org in rows:
+            bound = []
+            for session in sessions:
+                names = {
+                    str(item.get("org_id"))
+                    for item in session.get("bindings") or []
+                }
+                if str(org["org_id"]) in names:
+                    bound.append(
+                        {
+                            "chat_type": session["chat_type"],
+                            "chat_id": session["chat_id"],
+                            "user_id": session["user_id"],
+                            "session_key": session["session_key"],
+                            "name": session["name"],
+                            "scope": session["scope"],
+                        }
+                    )
+            org["has_password"] = bool(org["has_password"])
+            org["enabled"] = bool(org["enabled"])
+            org["bound_sessions"] = bound
+            org["bound_count"] = len(bound)
+            org["bound_label"] = (
+                "、".join(
+                    f"{item['name']}（{'群' if item['chat_type'] == 'group' else '单聊'}）"
+                    for item in bound
+                )
+                if bound
+                else "未绑定"
+            )
+
+        return {
+            "now": iso(self.clock.now()),
+            "note": (
+                "单位库与会话列表写同一张 chat_org_binding：任一侧改完，另一侧刷新即可见。"
+                "税号/手机号/密码只在本机看板展示，密码默认打码。"
+            ),
+            "orgs": rows,
+            "sessions": sessions,
         }
 
     # --- 任务看板 -----------------------------------------------------------
