@@ -5,6 +5,11 @@
 当前分支在 `feat/s3-archive-backup` 之上接入 **S4 真只读工具**：把 S2 的「查客户 / 查税号 / 试算」
 三个 stub 换成真柠檬云 CLI，**stub 保留**、按 `lemon.mode` 切换（默认 stub），真提交默认禁用。
 
+S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现 payload 带了 `buyer_name` /
+`buyer_tax_no` 但本轮没有客户事实时，自动补调一次 `search_customer` 再走原有防编造校验
+（命中唯一 → 继续；多候选 → `NEED_CLARIFY`；零命中 → 「未查询到该企业信息」；补查失败 → 原样转述）。
+详见 [docs/S2-意图与槽位.md](docs/S2-意图与槽位.md) §3.1。
+
 - 骨架方案：[docs/骨架方案-v1.md](docs/骨架方案-v1.md)
 - S1 真入口与本机验证：[docs/S1-真入口.md](docs/S1-真入口.md)
 - S2 意图与槽位：[docs/S2-意图与槽位.md](docs/S2-意图与槽位.md)
@@ -19,7 +24,7 @@
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 214 passed
+python -m pytest -q tests                            # 228 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key

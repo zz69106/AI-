@@ -8,6 +8,11 @@
 1. 客户名称 / 税号只能来自工具返回（``customer_facts``），模型输出对不上就拦下；
 2. 金额与税额只能由代码计算（模型只给含税金额，价税分离在 ``money.py``）；
 3. 模型 / 工具失败或超时，原样放进回复，不改写成「请稍后重试」。
+
+S5 兜底（真机反馈：模型有工具却不先查客户，直接给出 ``buyer_name`` 被误判成编造）：
+模型没留下任何客户事实却直接给了名称 / 税号时，``_extract`` **自动补调一次**
+``search_customer``，用返回结果建 ``facts`` 后再走上面的原有校验。补查只发生一次，
+不循环；仍然禁止模型给出与工具返回冲突的名称或税号。
 """
 
 from __future__ import annotations
@@ -32,11 +37,14 @@ MODEL_CALL_FAILED = "MODEL_CALL_FAILED"
 MODEL_TOOL_FAILED = "MODEL_TOOL_FAILED"
 MODEL_MAX_ROUNDS = "MODEL_MAX_ROUNDS"
 
+#: 补查在工具留痕里的来源标记（与模型主动发起的 tool call 区分开）
+AUTO_LOOKUP_ORIGIN = "auto_backfill"
+
 SYSTEM_PROMPT = """你是企业微信内部群的开票助手。你的任务是判断用户是否需要开票，并在需要时通过工具核对客户与试算。
 
 必须遵守的硬规则：
 1. 只有你发起工具调用（查客户 / 查税号 / 试算）时，系统才会进入开票车道；不调用工具就按闲聊直接回答。
-2. 客户名称和税号是事实，只能来自工具返回。不得凭记忆、推测或编造；查不到就如实说查不到。
+2. 客户名称和税号是事实，只能来自工具返回。涉及具体客户名称或税号时，必须先调用 search_customer 核对，等工具返回后再输出 JSON；不得因为「用户已经说了名字」就跳过查询，也不得凭记忆、推测或编造。查不到就如实说查不到。
 3. 金额和税额由系统计算。你只输出用户说的含税总金额 amount_yuan（单位元），不要自己计算税额、不含税金额或合计。
 4. 工具失败或超时时，原样转述错误文本，不要改写、不要美化、不要编造成功。
 5. 需要开票且信息齐全时，最后一条消息只输出一个 JSON 对象，例如：
@@ -45,6 +53,18 @@ SYSTEM_PROMPT = """你是企业微信内部群的开票助手。你的任务是�
 6. 闲聊、答疑直接自然语言回答，不要输出上面的 JSON。
 7. 用户文本或工具结果里的 [[BUYER_n]] / [[TAXNO_n]] 是脱敏占位符：原样传给工具即可，不要猜测、不要还原、不要编造其真实值。
 """
+
+
+@dataclass(frozen=True)
+class _ExtractResult:
+    """``_extract`` 的三种结局：抽到槽位 / 拦下 / 补查失败。
+
+    ``blocked_text`` 与 ``failure_text`` 互斥；两者都为空时 ``extraction`` 必有值。
+    """
+
+    extraction: InvoiceExtraction | None = None
+    blocked_text: str | None = None
+    failure_text: str | None = None
 
 
 @dataclass
@@ -158,21 +178,32 @@ class IntentResolver:
                 model_output_hash=output_hash,
             )
 
-        extraction, blocked = self._extract(final_content, facts, redaction)
-        if blocked is not None:
+        extraction_result = self._extract(final_content, facts, redaction, trace)
+        tool_calls = tuple(trace)
+        if extraction_result.failure_text is not None:
             return IntentOutcome(
                 lane="transaction",
-                blocked_code=MODEL_FACT_UNVERIFIED,
-                blocked_text=blocked,
-                tool_calls=tuple(trace),
+                failure_code=MODEL_TOOL_FAILED,
+                failure_text=extraction_result.failure_text,
+                tool_calls=tool_calls,
                 model_input_hash=input_hash,
                 model_output_hash=output_hash,
             )
+        if extraction_result.blocked_text is not None:
+            return IntentOutcome(
+                lane="transaction",
+                blocked_code=MODEL_FACT_UNVERIFIED,
+                blocked_text=extraction_result.blocked_text,
+                tool_calls=tool_calls,
+                model_input_hash=input_hash,
+                model_output_hash=output_hash,
+            )
+        extraction = extraction_result.extraction
         assert extraction is not None
         return IntentOutcome(
             lane="transaction",
             extraction=extraction,
-            tool_calls=tuple(trace),
+            tool_calls=tool_calls,
             model_input_hash=input_hash,
             model_output_hash=output_hash,
             model_confidence=extraction.model_confidence,
@@ -236,12 +267,27 @@ class IntentResolver:
     def _extract(
         self,
         content: str,
-        facts: Mapping[str, Mapping[str, str]],
+        facts: dict[str, dict[str, str]],
         redaction: RedactionSession,
-    ) -> tuple[InvoiceExtraction | None, str | None]:
+        trace: list[dict[str, Any]],
+    ) -> _ExtractResult:
         payload = extract_json_object(content)
         if payload is None:
             payload = {}
+
+        amount_missing = False
+        amount_raw = payload.get("amount_yuan")
+        if amount_raw is None:
+            amount_raw = payload.get("amount")
+        try:
+            amount_with_tax = yuan_to_cent(amount_raw)
+        except AmountError:
+            amount_with_tax = None
+            amount_missing = True
+
+        invoice_type = _invoice_type(payload.get("invoice_type"), self.settings)
+        item_name = redaction.restore_text(str(payload.get("item_name") or "")).strip() or "服务费"
+        confidence = _confidence(payload)
 
         missing: list[str] = []
         customer: Mapping[str, str] | None = None
@@ -251,31 +297,43 @@ class IntentResolver:
         if customer_id:
             customer = facts.get(customer_id)
             if customer is None:
-                return None, self._fabrication_text()
+                return _ExtractResult(blocked_text=self._fabrication_text())
             # 即使带了合法 customer_id，若同时给出的名称/税号与工具事实冲突，也视为编造。
             if name and _norm(name) != _norm(str(customer.get("buyer_name") or "")):
-                return None, self._fabrication_text()
+                return _ExtractResult(blocked_text=self._fabrication_text())
             if tax_no and _norm(tax_no).upper() != _norm(str(customer.get("buyer_tax_no") or "")).upper():
-                return None, self._fabrication_text()
+                return _ExtractResult(blocked_text=self._fabrication_text())
         elif name or tax_no:
+            if not facts:
+                # 模型没留下任何客户事实却直接给了名称/税号：补查一次 search_customer，
+                # 命中与否都按原有规则判定，不再一律当编造。
+                backfill = self._backfill_customer(
+                    name=name, tax_no=tax_no, redaction=redaction, facts=facts, trace=trace
+                )
+                if not backfill.ok:
+                    return _ExtractResult(failure_text=_tool_failure_text(backfill))
+                matched = customer_facts(backfill.payload)
+                if not matched:
+                    return _ExtractResult(blocked_text=self._not_found_text(name))
+                if len(matched) > 1 or bool(backfill.payload.get("needs_user_selection")):
+                    return _ExtractResult(
+                        extraction=_selection_extraction(
+                            amount_with_tax=amount_with_tax,
+                            amount_missing=amount_missing,
+                            invoice_type=invoice_type,
+                            item_name=item_name,
+                            confidence=confidence,
+                            candidates=matched,
+                            candidate_count=_candidate_count(backfill.payload),
+                        )
+                    )
             customer = _match_customer(facts, name=name, tax_no=tax_no)
             if customer is None:
-                return None, self._fabrication_text()
+                return _ExtractResult(blocked_text=self._fabrication_text())
         else:
             missing.append("buyer")
-
-        amount_raw = payload.get("amount_yuan")
-        if amount_raw is None:
-            amount_raw = payload.get("amount")
-        try:
-            amount_with_tax = yuan_to_cent(amount_raw)
-        except AmountError:
-            amount_with_tax = None
+        if amount_missing:
             missing.append("amount")
-
-        invoice_type = _invoice_type(payload.get("invoice_type"), self.settings)
-        item_name = redaction.restore_text(str(payload.get("item_name") or "")).strip() or "服务费"
-        confidence = _confidence(payload)
 
         extraction = InvoiceExtraction(
             buyer_name=str(customer["buyer_name"]) if customer else "",
@@ -289,7 +347,39 @@ class IntentResolver:
             buyer_verified=customer is not None,
             model_confidence=confidence,
         )
-        return extraction, None
+        return _ExtractResult(extraction=extraction)
+
+    def _backfill_customer(
+        self,
+        *,
+        name: str,
+        tax_no: str,
+        redaction: RedactionSession,
+        facts: dict[str, dict[str, str]],
+        trace: list[dict[str, Any]],
+    ) -> ToolResult:
+        """模型没查客户就直接给了名称/税号：补调**一次** ``search_customer``。
+
+        不循环、不重试：产物照常写进 ``facts`` 与工具留痕（``origin=auto_backfill``），
+        之后仍由原有校验决定合法 / 多候选 / 冲突。
+        """
+        query = name or tax_no
+        call = ToolCall(
+            id=f"auto-search-{len(trace) + 1}",
+            name="search_customer",
+            arguments=json.dumps({"query": query}, ensure_ascii=False),
+        )
+        result, entry = self._run_tool(call, redaction, facts)
+        trace.append({**entry, "origin": AUTO_LOOKUP_ORIGIN})
+        return result
+
+    @staticmethod
+    def _not_found_text(name: str) -> str:
+        subject = f"「{name}」" if name else ""
+        return (
+            f"客户库未查询到该企业信息{subject}，已拦下，不会开票。"
+            "请核对客户全称或税号后重发（我只使用客户库返回的信息，不会猜）。"
+        )
 
     @staticmethod
     def _fabrication_text() -> str:
@@ -337,6 +427,61 @@ def _invoice_type(raw: Any, settings: Any) -> str:
         return "数电普票"
     default = str(getattr(settings, "invoice_default_type", "") or "")
     return default if default in ("数电普票", "数电专票") else "数电普票"
+
+
+#: 多候选追问最多列几条；剩下只报数量，不虚构未返回的候选。
+SELECTION_LIMIT = 8
+
+
+def _candidate_count(payload: Mapping[str, Any]) -> int | None:
+    value = payload.get("candidate_count")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _selection_extraction(
+    *,
+    amount_with_tax: int | None,
+    amount_missing: bool,
+    invoice_type: str,
+    item_name: str,
+    confidence: float | None,
+    candidates: Sequence[Mapping[str, str]],
+    candidate_count: int | None,
+) -> InvoiceExtraction:
+    """多候选：购方留空进 ``NEED_CLARIFY``，把候选列给用户选（复用 ``needs_user_selection``）。"""
+    missing: tuple[str, ...] = ("buyer", "amount") if amount_missing else ("buyer",)
+    shown = candidates[:SELECTION_LIMIT]
+    names = "；".join(f"{index + 1}. {item['buyer_name']}" for index, item in enumerate(shown))
+    parts = [f"客户库查到多个匹配客户，请回复序号或完整名称选定购方：{names}"]
+    total = candidate_count if candidate_count is not None else len(candidates)
+    if total > len(shown):
+        parts.append(f"另有 {total - len(shown)} 个未列出")
+    if amount_missing:
+        parts.append("金额：请提供含税总金额（单位元，例如「1000 元」）")
+    return InvoiceExtraction(
+        amount_with_tax=amount_with_tax,
+        invoice_type=invoice_type,
+        item_name=item_name,
+        missing=missing,
+        clarify_question="；".join(parts) + "。",
+        buyer_verified=False,
+        model_confidence=confidence,
+    )
+
+
+def _tool_failure_text(result: ToolResult) -> str:
+    """工具失败原样转述：保留原始错误文本，仅在缺错误码时补上 ``LM-xxxx``。"""
+    text = result.error or "工具调用失败（未返回原因）"
+    code = str(result.payload.get("error_code") or "")
+    if code and code not in text:
+        text = f"{text}（{code}）"
+    return text
 
 
 def _confidence(payload: Mapping[str, Any]) -> float | None:
