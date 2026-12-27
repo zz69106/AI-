@@ -58,9 +58,13 @@ class DpapiSecretProvider:
 
 
 def resolve_provider(*, allow_env: bool) -> SecretProvider | None:
-    """返回可用的取值通道；都没有则返回 None（启动不失败，但任何 ``*_ref`` 都无法解析）。"""
-    if os.name == "nt":
-        return DpapiSecretProvider()
+    """返回可用的取值通道；都没有则返回 None（启动不失败，但任何 ``*_ref`` 都无法解析）。
+
+    显式 ``allow_env`` 优先于平台判断：Windows 本机联调 S1 长连接时也需要用环境变量
+    临时注入机器人 Secret；生产模式不传 ``allow_env``，Windows 仍走 DPAPI。
+    """
     if allow_env:
         return EnvSecretProvider()
+    if os.name == "nt":
+        return DpapiSecretProvider()
     return None

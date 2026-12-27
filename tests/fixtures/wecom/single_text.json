@@ -1,0 +1,19 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": {
+    "req_id": "FIXTURE_REQ_SINGLE_0001"
+  },
+  "body": {
+    "msgid": "FIXTURE_MSG_SINGLE_0001=",
+    "aibotid": "FIXTURE_AIBOT_0001",
+    "chattype": "single",
+    "from": {
+      "userid": "FIXTURE_USER_LISI"
+    },
+    "response_url": "https://example.invalid/response/FIXTURE_SINGLE",
+    "msgtype": "text",
+    "text": {
+      "content": "开一张 100 元的数电普票，服务费"
+    }
+  }
+}

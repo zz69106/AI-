@@ -9,7 +9,7 @@
     "corpid": "ww-demo-corp",
     "agent_id": "1000002",
     "secret_ref": "wecom.secret",
-    "ws_endpoint": "wss://qyapi.example.local/aibot"
+    "ws_endpoint": "wss://openws.work.weixin.qq.com"
   },
   "model": {
     "provider": "deepseek",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import secrets
 import sys
 import uuid
@@ -19,6 +20,8 @@ from app.config.loader import load_config
 from app.config.secrets import EnvSecretProvider
 from app.config.signature import load_key_file, sign_file
 from app.errors import AppError
+from app.gateway.wecom_ingress import WeComAibotIngress
+from app.gateway.wecom_reply import AibotReplySink
 from app.main import App, boot, describe
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -224,6 +227,34 @@ def cmd_demo(args: argparse.Namespace) -> int:
         app.close()
 
 
+def cmd_serve_wecom(args: argparse.Namespace) -> int:
+    """启动真实企微智能机器人长连接（S1 真入口）。"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    sink = AibotReplySink()
+    app = boot(
+        args.config,
+        key_file=args.key_file,
+        allow_env_secrets=args.allow_env_secrets,
+        sink=sink,
+    )
+    try:
+        ingress = WeComAibotIngress(
+            gateway=app.gateway,
+            sink=sink,
+            settings=app.settings,
+            provider=app.secrets,
+            clock=app.clock,
+            lock_path=args.lock_file,
+        )
+        ingress.run()
+        return 0
+    finally:
+        app.close()
+
+
 def cmd_show_task(args: argparse.Namespace) -> int:
     app = _open_app(args)
     try:
@@ -276,6 +307,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-file")
     p.add_argument("--task-id", required=True)
     p.set_defaults(func=cmd_show_task)
+
+    p = sub.add_parser("serve-wecom", help="启动企微智能机器人长连接（S1 真入口）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument(
+        "--allow-env-secrets",
+        action="store_true",
+        help="开发态允许用环境变量解析 *_ref（生产不要加）",
+    )
+    p.add_argument("--lock-file", default=None, help="单实例锁文件，默认在运行库同目录")
+    p.set_defaults(func=cmd_serve_wecom)
 
     return parser
 

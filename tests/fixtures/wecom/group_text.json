@@ -1,0 +1,20 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": {
+    "req_id": "FIXTURE_REQ_GROUP_0001"
+  },
+  "body": {
+    "msgid": "FIXTURE_MSG_GROUP_0001=",
+    "aibotid": "FIXTURE_AIBOT_0001",
+    "chatid": "FIXTURE_CHAT_GROUP_0001",
+    "chattype": "group",
+    "from": {
+      "userid": "FIXTURE_USER_ZHANGSAN"
+    },
+    "response_url": "https://example.invalid/response/FIXTURE_GROUP",
+    "msgtype": "text",
+    "text": {
+      "content": "给杭州测试贸易有限公司（税号 91330100MA2TEST01X）开一张 1000 元的数电普票，服务费"
+    }
+  }
+}

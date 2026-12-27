@@ -54,6 +54,8 @@ class Settings:
     tenant_id: str
     corpid: str
     agent_id: str
+    wecom_secret_ref: str
+    wecom_ws_endpoint: str
     runtime_db_path: Path
     archive_path: Path
     authorized_confirmer_ids: tuple[str, ...]
@@ -81,6 +83,8 @@ class Settings:
             tenant_id=str(_require(document, "tenant_id")),
             corpid=str(_require(document, "wecom.corpid")),
             agent_id=str(_require(document, "wecom.agent_id")),
+            wecom_secret_ref=str(_optional(document, "wecom.secret_ref", "")),
+            wecom_ws_endpoint=str(_optional(document, "wecom.ws_endpoint", "")),
             runtime_db_path=_path(document, "storage.local_runtime.path", base_dir),
             archive_path=_path(document, "storage.local_archive.path", base_dir),
             authorized_confirmer_ids=confirmers,

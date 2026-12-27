@@ -57,9 +57,7 @@ def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
         "agent_id": str(frame.get("agent_id", "")),
         "chat_id": str(frame.get("chatid", "")),
         "chat_type": str(frame.get("chattype", "group")),
-        "chat_name": frame.get("chatname"),
         "user_id": str(frame.get("userid", "")),
-        "user_name": frame.get("username"),
         "text": str(frame.get("text", "")).strip(),
         "attachments": [],
         "received_at": received_at,
@@ -70,10 +68,17 @@ def build_event(frame: Mapping[str, Any], *, now: str) -> dict[str, Any]:
         },
         "idempotency_key": f"{frame.get('corpid', '')}:{frame.get('chatid', '')}:{frame['msgid']}",
         "degraded": False,
-        "raw_hash": hashlib.sha256(
+        # 长连接入口传入的是「已映射的扁平帧」，原始 SDK 帧的哈希由适配层算好放进 raw_hash；
+        # 没有传入时保持骨架行为，对当前字典求哈希。
+        "raw_hash": str(frame.get("raw_hash") or hashlib.sha256(
             json.dumps(frame, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest(),
+        ).hexdigest()),
     }
+    # 可选字段「缺失」与「显式 null」不同：契约要求出现时必须是字符串。
+    if frame.get("chatname") is not None:
+        event["chat_name"] = str(frame["chatname"])
+    if frame.get("username") is not None:
+        event["user_name"] = str(frame["username"])
     return event
 
 
@@ -112,8 +117,17 @@ class SessionGateway:
 
         rejection = self._guard(event)
         if rejection is not None:
-            self._record_rejected(event, rejection, now)
+            inserted = self._record_rejected(event, rejection, now)
+            if not inserted:
+                # 同一 msgid 的重复投递：台账唯一键已存在，不再产生第二条回复。
+                return IngestResult(accepted=False, duplicate=True, error_code=rejection.code)
+            if event.get("msg_type") == "event":
+                # enter_chat 等事件走 welcome 通道（aibot_respond_welcome_msg），
+                # S1 只做入站落库，不发普通被动回复；台账记 skipped。
+                self._mark_replied(event["event_id"], "skipped")
+                return IngestResult(accepted=False, error_code=rejection.code)
             reply = Reply(text=rejection.message)
+            self._mark_replied(event["event_id"], "sent")
             self.sink.send(reply)
             return IngestResult(accepted=False, reply=reply, error_code=rejection.code)
 
@@ -176,6 +190,25 @@ class SessionGateway:
             first = exc.issues[0]
             code = exc.error_codes[0] if exc.error_codes else RULE_TO_CODE.get(first.rule, first.rule)
             return AppError(code, first.message, doc_ref=first.doc_ref)
+        missing = [
+            name
+            for name in ("event_id", "corpid", "agent_id", "user_id")
+            if not str(event.get(name) or "").strip()
+        ]
+        if missing:
+            return AppError(
+                "SESSION_IDENTITY_MISSING",
+                f"身份五元组缺项：{'、'.join(missing)}",
+                doc_ref="§3.1",
+            )
+        # 单聊 chatid 为空是企微协议的正常情况（官方：chatid 仅群聊返回）；
+        # 群聊缺 chatid 才是身份不完整，必须拒收并留台账。
+        if event["chat_type"] == "group" and not str(event.get("chat_id") or "").strip():
+            return AppError(
+                "SESSION_GROUP_CHAT_ID_MISSING",
+                "群聊事件缺少 chatid（单聊 chatid 为空是正常情况）",
+                doc_ref="§3.1",
+            )
         if event["corpid"] != self.settings.corpid:
             return AppError(
                 "SESSION_CORPID_MISMATCH",
@@ -184,7 +217,7 @@ class SessionGateway:
             )
         return None
 
-    def _record_rejected(self, event: Mapping[str, Any], rejection: AppError, now: str) -> None:
+    def _record_rejected(self, event: Mapping[str, Any], rejection: AppError, now: str) -> bool:
         with self.db.transaction() as tx:
             inserted = self.ledger.record(
                 tx,
@@ -215,6 +248,7 @@ class SessionGateway:
                     error_code=rejection.code,
                     detail={"msg_type": event.get("msg_type"), "chat_type": event.get("chat_type")},
                 )
+        return inserted
 
     def _mark_replied(self, event_id: str, state: str) -> None:
         with self.db.transaction() as tx:

@@ -1,0 +1,19 @@
+{
+  "cmd": "aibot_event_callback",
+  "headers": {
+    "req_id": "FIXTURE_REQ_ENTER_0001"
+  },
+  "body": {
+    "msgid": "FIXTURE_MSG_ENTER_0001=",
+    "create_time": 1700000000,
+    "aibotid": "FIXTURE_AIBOT_0001",
+    "from": {
+      "corpid": "FIXTURE_CORP_0001",
+      "userid": "FIXTURE_USER_WANGWU"
+    },
+    "msgtype": "event",
+    "event": {
+      "eventtype": "enter_chat"
+    }
+  }
+}

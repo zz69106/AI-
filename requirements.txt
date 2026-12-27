@@ -1,0 +1,5 @@
+jsonschema>=4.0
+pytest>=8.0
+
+# S1 真入口：企微智能机器人长连接 SDK
+wecom-aibot-python-sdk>=1.0.2,<2
