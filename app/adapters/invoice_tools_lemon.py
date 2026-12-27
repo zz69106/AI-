@@ -42,28 +42,36 @@ INVOICE_TYPES = ("数电普票", "数电专票")
 USCC_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 USCC_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
 
+#: 官方 CLI 查询企业只有 ``--query`` 一个入参（名称或税号都走这里）。
+#: ``search_customer`` 与 ``get_customer`` 共用同一形状，不另猜 ``--uscc`` / ``--id``。
+_ENTERPRISE_SEARCH = ("issue-search-enterprise", "--query")
+
 _ID_KEYS = ("customer_id", "customerId", "enterpriseId", "enterprise_id", "id", "uscc")
+#: 真实返回（CLI 0.1.17）的元素字段就是 ``name`` / ``uscc``，放最前；
+#: 其余是历史别名，只做兼容，命中顺序永远真实字段优先。
 _NAME_KEYS = (
+    "name",
     "buyer_name",
     "buyerName",
     "enterpriseName",
     "enterprise_name",
-    "name",
     "companyName",
     "purchaserName",
 )
 _TAX_KEYS = (
+    "uscc",
     "buyer_tax_no",
     "buyerTaxNo",
-    "uscc",
     "taxNo",
     "tax_no",
     "creditCode",
     "taxpayerId",
     "nsrsbh",
 )
-#: 官方 CLI 的列表字段在不同子命令/版本下名字不一，按顺序探测（只认结构，不猜语义）
+#: 官方 CLI 的列表字段在不同子命令/版本下名字不一，按顺序探测（只认结构，不猜语义）。
+#: ``candidates`` 是 ``issue-search-enterprise`` 的真实字段，优先级最高。
 _LIST_KEYS = (
+    "candidates",
     "enterprises",
     "enterpriseList",
     "enterprise_list",
@@ -110,6 +118,24 @@ def _first(row: Mapping[str, Any], keys: Sequence[str]) -> str:
     return ""
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in ("1", "true", "yes", "y")
+
+
+def _as_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def _iter_rows(payload: Any, depth: int = 0) -> tuple[list[Mapping[str, Any]], bool]:
     """在返回体里找客户行列表；返回 ``(行, 是否找到可识别结构)``。"""
     if depth > 3:
@@ -132,14 +158,23 @@ def _iter_rows(payload: Any, depth: int = 0) -> tuple[list[Mapping[str, Any]], b
     return [], False
 
 
-def normalize_customers(payload: Mapping[str, Any]) -> tuple[list[dict[str, str]], bool, int]:
-    """把 CLI 返回归一成 ``{customer_id, buyer_name, buyer_tax_no}``。
+@dataclass(frozen=True)
+class SearchResult:
+    """``issue-search-enterprise`` 的归一结果。
 
-    ``(customers, shaped, row_count)``：``shaped`` 表示认出了列表结构，``row_count`` 是原始行数。
-    只有名称与税号都拿得到的行才算"客户事实"，缺字段的行丢弃；
-    「有行但一行都归一不出来」属返回体缺字段（``LM-4003``），不是"查无此客户"。
+    ``customers`` 是唯一可信的客户事实；``message`` / ``needs_user_selection`` /
+    ``candidate_count`` 原样带出，供上层追问「用哪一个候选」。
     """
-    rows, shaped = _iter_rows(payload)
+
+    customers: list[dict[str, str]]
+    shaped: bool
+    row_count: int
+    message: str = ""
+    needs_user_selection: bool = False
+    candidate_count: int | None = None
+
+
+def _rows_to_customers(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     customers: list[dict[str, str]] = []
     seen: set[str] = set()
     for row in rows:
@@ -155,7 +190,47 @@ def normalize_customers(payload: Mapping[str, Any]) -> tuple[list[dict[str, str]
         customers.append(
             {"customer_id": customer_id, "buyer_name": name, "buyer_tax_no": tax_no}
         )
-    return customers, shaped, len(rows)
+    return customers
+
+
+def normalize_search_payload(payload: Mapping[str, Any]) -> SearchResult:
+    """归一 ``issue-search-enterprise`` 的真实返回体。
+
+    真实形状（CLI 0.1.17）::
+
+        {"candidate_count": 1,
+         "candidates": [{"name": "...", "uscc": "..."}],
+         "selected_candidate": {"name": "...", "uscc": "..."} | null,
+         "needs_user_selection": false,
+         "message": "..."}
+
+    - 以 ``candidates`` 为准；``selected_candidate`` 非空时作为唯一结果兜底；
+    - ``candidate_count == 0`` + 空列表是合法的「查无此人」，不是缺字段；
+    - ``needs_user_selection`` / ``message`` / ``candidate_count`` 原样透传。
+    """
+    rows, shaped = _iter_rows(payload)
+    selected = payload.get("selected_candidate")
+    if not rows and isinstance(selected, Mapping):
+        rows = [selected]
+        shaped = True
+    candidate_count = _as_count(payload.get("candidate_count"))
+    if candidate_count == 0 and not rows:
+        # 真实返回里「未查询到企业信息」是合法结果，不能当 LM-4003
+        shaped = True
+    return SearchResult(
+        customers=_rows_to_customers(rows),
+        shaped=shaped,
+        row_count=len(rows),
+        message=str(payload.get("message") or "").strip(),
+        needs_user_selection=_as_bool(payload.get("needs_user_selection")),
+        candidate_count=candidate_count,
+    )
+
+
+def normalize_customers(payload: Mapping[str, Any]) -> tuple[list[dict[str, str]], bool, int]:
+    """兼容旧调用方的三元组视图；新代码请用 ``normalize_search_payload``。"""
+    result = normalize_search_payload(payload)
+    return result.customers, result.shaped, result.row_count
 
 
 @dataclass
@@ -246,31 +321,32 @@ class LemonInvoiceTools:
         if not query:
             return self._bad_args("search_customer", "缺少 query")
         payload = self.cli.run_json(
-            ["issue-search-enterprise", "--query", query],
+            [*_ENTERPRISE_SEARCH, query],
             cache_key=f"search:{query}",
         )
-        customers, shaped, row_count = normalize_customers(payload)
-        if not shaped:
+        result = normalize_search_payload(payload)
+        if not result.shaped:
             raise LemonCliError(
                 "LM-4003",
                 "柠檬云返回体缺字段：issue-search-enterprise 未给出可识别的客户列表"
                 f"（顶层字段：{','.join(sorted(payload)[:8]) or '空'}）",
             )
-        if row_count and not customers:
+        if result.row_count and not result.customers:
             raise LemonCliError(
                 "LM-4003",
-                f"柠檬云返回体缺字段：{row_count} 条客户行都缺少名称或税号，无法作为客户事实使用",
+                f"柠檬云返回体缺字段：{result.row_count} 条客户行都缺少名称或税号，无法作为客户事实使用",
             )
-        return ToolResult(
-            name="search_customer",
-            ok=True,
-            payload={
-                "ok": True,
-                "provider": PROVIDER,
-                "customers": customers,
-                "matched": len(customers),
-            },
-        )
+        body: dict[str, Any] = {
+            "ok": True,
+            "provider": PROVIDER,
+            "customers": result.customers,
+            "matched": len(result.customers),
+            "message": result.message,
+            "needs_user_selection": result.needs_user_selection,
+        }
+        if result.candidate_count is not None:
+            body["candidate_count"] = result.candidate_count
+        return ToolResult(name="search_customer", ok=True, payload=body)
 
     def _get_customer(self, arguments: Mapping[str, Any]) -> ToolResult:
         customer_id = str(arguments.get("customer_id") or "").strip()
@@ -395,7 +471,11 @@ class LemonInvoiceTools:
     # --- 辅助 ---------------------------------------------------------------
 
     def _lookup_customer(self, customer_id: str) -> dict[str, str] | None:
-        """按 ID 找客户事实：先查 5 分钟缓存，再把形如税号的 ID 送回 CLI 检索一次。"""
+        """按 ID 找客户事实：先查 5 分钟缓存，再把形如税号的 ID 送回 CLI 检索一次。
+
+        税号也走 ``issue-search-enterprise --query <uscc>``（官方 CLI 没有独立的按税号入参），
+        与 ``search_customer`` 完全同一形状。
+        """
         target = _norm_tax_no(customer_id)
         for payload in self.cli.cached_payloads("search:"):
             for fact in normalize_customers(payload)[0]:
@@ -404,7 +484,7 @@ class LemonInvoiceTools:
         if not _looks_like_uscc(customer_id):
             return None
         payload = self.cli.run_json(
-            ["issue-search-enterprise", "--query", customer_id],
+            [*_ENTERPRISE_SEARCH, customer_id],
             cache_key=f"search:{customer_id}",
         )
         for fact in normalize_customers(payload)[0]:

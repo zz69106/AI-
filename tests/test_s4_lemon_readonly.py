@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,7 @@ from app.adapters.invoice_tools_lemon import (
     LemonInvoiceTools,
     check_uscc,
     normalize_customers,
+    normalize_search_payload,
 )
 from app.adapters.invoice_tools_stub import StubInvoiceTools
 from app.adapters.lemon_cli import LemonCli, LemonCliConfig, parse_stdout_json
@@ -30,6 +32,13 @@ SEARCH_JSON = json.dumps(
     {"enterpriseList": [{"enterpriseName": "杭州示例客户有限公司", "uscc": VALID_USCC}]},
     ensure_ascii=False,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures" / "lemon"
+
+
+def real_payload(name: str) -> str:
+    """真机样本原文（CLI 0.1.17 ``issue-search-enterprise --query``）。"""
+    return (FIXTURES / name).read_text(encoding="utf-8")
 
 
 class Proc:
@@ -182,6 +191,106 @@ def test_normalize_customers_drops_rows_without_tax_no():
     assert customers == [
         {"customer_id": VALID_USCC, "buyer_name": "完整公司", "buyer_tax_no": VALID_USCC}
     ]
+
+
+# ---------------------------------------------------------------------------
+# 真机样本（CLI 0.1.17）：candidates / selected_candidate / candidate_count
+# ---------------------------------------------------------------------------
+
+
+def test_real_unique_candidate_is_normalized(tmp_path):
+    """唯一命中：candidates 一条，selected_candidate 也是它。"""
+    tools, seen = make_tools(
+        tmp_path, [Proc(stdout=real_payload("search_enterprise_unique.json"))]
+    )
+    result = tools.call("search_customer", {"query": "昌邑德勤企业管理有限公司"})
+
+    assert result.ok is True, result.payload
+    assert result.payload["customers"] == [
+        {
+            "customer_id": "9137078606590107X6",
+            "buyer_name": "昌邑德勤企业管理有限公司",
+            "buyer_tax_no": "9137078606590107X6",
+        }
+    ]
+    assert result.payload["matched"] == 1
+    assert result.payload["candidate_count"] == 1
+    assert result.payload["message"] == "查询到唯一企业，已可默认选择"
+    assert result.payload["needs_user_selection"] is False
+    assert len(seen["spawns"]) == 1
+
+
+def test_real_many_candidates_passes_needs_user_selection(tmp_path):
+    """多候选：needs_user_selection=true 必须透传，且以 candidates 列表为准。
+
+    样本在请求里被省略为 ``...``，fixture 只保留原文可见的两条候选与声明数 19，
+    不虚构被省略的 17 条。
+    """
+    tools, _ = make_tools(
+        tmp_path, [Proc(stdout=real_payload("search_enterprise_many.json"))]
+    )
+    result = tools.call("search_customer", {"query": "德勤"})
+
+    assert result.ok is True, result.payload
+    assert [item["buyer_name"] for item in result.payload["customers"]] == [
+        "德勤有限公司",
+        "意德勤有限公司",
+    ]
+    assert [item["buyer_tax_no"] for item in result.payload["customers"]] == [
+        "39923110",
+        "38726040",
+    ]
+    assert result.payload["candidate_count"] == 19
+    assert result.payload["needs_user_selection"] is True
+
+
+def test_real_empty_payload_is_valid_not_lm4003(tmp_path):
+    """candidate_count=0 / candidates=[] 是合法「查无此人」，带 message 返回空列表。"""
+    tools, _ = make_tools(
+        tmp_path, [Proc(stdout=real_payload("search_enterprise_empty.json"))]
+    )
+    result = tools.call("search_customer", {"query": "潍坊市辛西数字科技有限公司"})
+
+    assert result.ok is True
+    assert result.payload["customers"] == []
+    assert result.payload["matched"] == 0
+    assert result.payload["candidate_count"] == 0
+    assert result.payload["message"] == "未查询到企业信息"
+    assert result.payload["needs_user_selection"] is False
+    assert "error_code" not in result.payload, "查无此人不是 LM-4003"
+
+
+def test_selected_candidate_is_fallback_when_candidates_missing():
+    result = normalize_search_payload(
+        {
+            "candidate_count": 1,
+            "candidates": [],
+            "selected_candidate": {"name": "昌邑德勤企业管理有限公司", "uscc": "9137078606590107X6"},
+            "needs_user_selection": False,
+        }
+    )
+
+    assert result.shaped is True
+    assert result.customers == [
+        {
+            "customer_id": "9137078606590107X6",
+            "buyer_name": "昌邑德勤企业管理有限公司",
+            "buyer_tax_no": "9137078606590107X6",
+        }
+    ]
+
+
+def test_real_candidates_take_priority_over_legacy_aliases():
+    result = normalize_search_payload(
+        {
+            "enterpriseList": [{"enterpriseName": "旧别名公司", "uscc": "39923110"}],
+            "candidates": [
+                {"name": "昌邑德勤企业管理有限公司", "uscc": "9137078606590107X6"}
+            ],
+        }
+    )
+
+    assert [item["buyer_name"] for item in result.customers] == ["昌邑德勤企业管理有限公司"]
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +456,23 @@ def test_get_customer_reuses_cached_search_result(tmp_path):
     assert result.payload["customer"]["buyer_tax_no"] == VALID_USCC
     assert result.payload["tax_no_valid"] is True
     assert len(seen["spawns"]) == 1, "缓存命中时不再打一次 CLI"
+
+
+def test_get_customer_by_uscc_uses_enterprise_search_query(tmp_path):
+    """税号回查与 search_customer 同一入参形状：issue-search-enterprise --query <uscc>。"""
+    tools, seen = make_tools(
+        tmp_path, [Proc(stdout=real_payload("search_enterprise_unique.json"))]
+    )
+    result = tools.call("get_customer", {"customer_id": "9137078606590107X6"})
+
+    assert result.ok is True, result.payload
+    assert result.payload["customer"]["buyer_name"] == "昌邑德勤企业管理有限公司"
+    assert result.payload["tax_no_valid"] is True
+
+    argv = seen["spawns"][0]
+    start = argv.index("issue-search-enterprise")
+    assert argv[start : start + 3] == ["issue-search-enterprise", "--query", "9137078606590107X6"]
+    assert "--uscc" not in argv and "--tax-no" not in argv, "不猜官方 CLI 没有的入参名"
 
 
 def test_get_customer_rejects_bad_checksum(tmp_path):
