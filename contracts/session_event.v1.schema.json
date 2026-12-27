@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.invoice-system.local/v1/session_event.schema.json",
+  "title": "SessionEvent v1",
+  "description": "会话事件契约（路线图 v3.0 §3.1，M1 → M2）。一期只接受 msg_type=text、chat_type=group；attachments 恒为空数组；契约内不承载任何明文凭据或验证码。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "trace_id",
+    "source",
+    "msg_type",
+    "corpid",
+    "agent_id",
+    "chat_id",
+    "chat_type",
+    "user_id",
+    "received_at",
+    "reply",
+    "idempotency_key",
+    "raw_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "session_event/1"
+    },
+    "event_id": {
+      "type": "string",
+      "description": "＝企微 msgid，全局唯一，幂等键"
+    },
+    "trace_id": {
+      "type": "string",
+      "description": "贯穿全链路"
+    },
+    "source": {
+      "enum": ["ws", "http_callback"]
+    },
+    "msg_type": {
+      "enum": ["text", "image", "file", "event", "unsupported"],
+      "description": "一期只接受 text，其余一律拒收（校验规则 SESSION_MSG_TYPE_REJECTED）"
+    },
+    "corpid": {
+      "type": "string",
+      "description": "企业 ID，必须与 Config 一致，否则拒收"
+    },
+    "agent_id": {
+      "type": "string",
+      "description": "智能机器人 ID"
+    },
+    "chat_id": {
+      "type": "string",
+      "description": "会话 ID（群 ID）"
+    },
+    "chat_type": {
+      "enum": ["group", "single"],
+      "description": "一期只接受 group（校验规则 SESSION_CHAT_TYPE_REJECTED）"
+    },
+    "chat_name": {
+      "type": "string",
+      "description": "群名，仅供台账可读"
+    },
+    "user_id": {
+      "type": "string",
+      "description": "发起人 ID"
+    },
+    "user_name": {
+      "type": "string",
+      "description": "发起人姓名（台账展示）"
+    },
+    "text": {
+      "type": "string",
+      "description": "原文（去首尾空白，不改写）"
+    },
+    "attachments": {
+      "type": "array",
+      "maxItems": 0,
+      "description": "一期恒为空数组：msg_type != text 一律拒收，不下载 media、不入档（D-11）；保留字段仅为向前兼容"
+    },
+    "received_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "回调到达时间"
+    },
+    "reply": {
+      "type": "object",
+      "description": "被动回复通道 {mode:\"passive\", token, expire_at}",
+      "required": ["mode", "token", "expire_at"],
+      "properties": {
+        "mode": {
+          "const": "passive"
+        },
+        "token": {
+          "type": "string",
+          "description": "被动回复 token（非长期凭据）"
+        },
+        "expire_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "idempotency_key": {
+      "type": "string",
+      "description": "建议 corpid:chat_id:event_id"
+    },
+    "degraded": {
+      "type": "boolean",
+      "default": false,
+      "description": "保留字段，K1 下恒为 false；仅当本地存档只读故障、转入「只写运行库」应急态时为 true（§4.2.5）"
+    },
+    "raw_hash": {
+      "$ref": "#/$defs/sha256",
+      "description": "原始报文 SHA-256（不存原文，防篡改）"
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601，必须带时区"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    }
+  }
+}

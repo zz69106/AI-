@@ -1,0 +1,452 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.invoice-system.local/v1/config.schema.json",
+  "title": "Config v1",
+  "description": "配置契约（路线图 v3.0 §3.4）。所有密钥、cookie、Secret 一律 *_ref 引用（DPAPI / Windows 凭据管理器），配置文件出现明文即视为缺陷；整体带 HMAC-SHA256 签名，启动强校验，失败报 CFG-5002 拒绝启动。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tenant_id",
+    "agency",
+    "wecom",
+    "model",
+    "invoice",
+    "storage",
+    "auth",
+    "ops",
+    "security"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "config/1"
+    },
+    "tenant_id": {
+      "type": "string",
+      "description": "机构 ID"
+    },
+    "agency": {
+      "type": "object",
+      "description": "机构名与联系人",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "contact": {
+          "type": "string"
+        }
+      }
+    },
+    "wecom": {
+      "type": "object",
+      "description": "企业微信接入；一期写死单企业",
+      "properties": {
+        "corpid": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "secret_ref": {
+          "type": "string",
+          "description": "只存引用（DPAPI 键名），不存明文"
+        },
+        "ws_endpoint": {
+          "type": "string",
+          "description": "长连接地址"
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "description": "模型网关；轮次上限防死循环",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "model_name": {
+          "type": "string"
+        },
+        "api_key_ref": {
+          "type": "string",
+          "description": "引用，不存明文"
+        },
+        "timeout_ms": {
+          "type": "integer"
+        },
+        "max_rounds": {
+          "type": "integer"
+        },
+        "redact_policy": {
+          "type": "object",
+          "description": "送模型前脱敏策略 {tax_no:true, buyer_name:true, placeholder_map_ref}",
+          "properties": {
+            "tax_no": {
+              "const": true
+            },
+            "buyer_name": {
+              "const": true
+            },
+            "placeholder_map_ref": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "invoice": {
+      "type": "object",
+      "properties": {
+        "default_type": {
+          "type": "string",
+          "description": "默认票种（文档标注 enum 但未给枚举值，见 README 含糊清单）"
+        },
+        "tax_rate_policy": {
+          "type": "object",
+          "description": "税率与商品编码映射"
+        },
+        "max_amount_per_invoice": {
+          "$ref": "#/$defs/moneyCent",
+          "description": "单笔上限，单位＝分"
+        },
+        "daily_limit": {
+          "$ref": "#/$defs/moneyCent",
+          "description": "日累计上限，单位＝分"
+        },
+        "require_quote": {
+          "const": true,
+          "description": "必须 true"
+        },
+        "confirm_mode": {
+          "enum": ["always", "threshold"]
+        },
+        "authorized_confirmer_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "授权确认人名单；变更须经 security.config_approval 本机审批"
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "K1",
+          "description": "固定 K1（全本地，§4.2.0）"
+        },
+        "local_runtime": {
+          "type": "object",
+          "description": "本地运行库（SQLite，运行时事实源）{path, mode, integrity_check_cron, wal}",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "mode": {
+              "const": "read_write"
+            },
+            "integrity_check_cron": {
+              "type": "string"
+            },
+            "wal": {
+              "type": "boolean"
+            }
+          }
+        },
+        "local_archive": {
+          "type": "object",
+          "description": "本地存档（文件系统，只增不改）{path, layout, pdfa, store_ofd, store_xml, immutable_append}",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "layout": {
+              "const": "by_year"
+            },
+            "pdfa": {
+              "type": "boolean"
+            },
+            "store_ofd": {
+              "type": "boolean"
+            },
+            "store_xml": {
+              "type": "boolean"
+            },
+            "immutable_append": {
+              "const": true
+            }
+          }
+        },
+        "backup": {
+          "type": "object",
+          "description": "备份策略；备份文件含税号与金额，必须加密；双介质轮换、写后回读校验",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "daily_incremental_at": {
+              "type": "string"
+            },
+            "weekly_full_at": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "encrypt": {
+              "type": "string",
+              "description": "加密算法，文档写死 aes-256-gcm"
+            },
+            "key_ref": {
+              "type": "string",
+              "description": "备份密钥引用，不存明文"
+            },
+            "retention_full_weeks": {
+              "type": "integer"
+            },
+            "offline_copy": {
+              "type": "boolean"
+            },
+            "media_count": {
+              "type": "integer"
+            },
+            "media_rotate": {
+              "type": "string"
+            },
+            "verify_after_write": {
+              "type": "boolean"
+            },
+            "freeze_after_days": {
+              "type": "integer"
+            },
+            "resume_on_success": {
+              "type": "boolean"
+            },
+            "key_custody": {
+              "type": "object",
+              "description": "备份密钥托管清单 {copies, holder[], location, handover_doc_ref}；密钥丢失＝全部备份作废",
+              "properties": {
+                "copies": {
+                  "type": "integer"
+                },
+                "holder": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "location": {
+                  "type": "string"
+                },
+                "handover_doc_ref": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "capacity": {
+          "type": "object",
+          "description": "容量与保留策略 {disk_min_free_pct, disk_warn_pct, archive_compress_after_years, doc_retention_years, archive_retention_years, emergency_release}",
+          "properties": {
+            "disk_min_free_pct": {
+              "type": "integer",
+              "description": "低于该值停机告警并拒新单（默认 10）"
+            },
+            "disk_warn_pct": {
+              "type": "integer",
+              "description": "低于该值仅告警（默认 20），必须与 ops.alert.disk_warn_pct 同值"
+            },
+            "archive_compress_after_years": {
+              "type": "integer"
+            },
+            "doc_retention_years": {
+              "type": "integer"
+            },
+            "archive_retention_years": {
+              "type": "integer"
+            },
+            "emergency_release": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "cdp_port": {
+          "const": 9222,
+          "description": "固定 9222"
+        },
+        "chrome_path": {
+          "type": "string",
+          "description": "Chrome 安装路径"
+        },
+        "ticket": {
+          "type": "object",
+          "description": "验证码旁路入口配置",
+          "properties": {
+            "receiver_endpoint": {
+              "type": "string",
+              "description": "8001 旁路入口"
+            },
+            "hmac_key_ref": {
+              "type": "string"
+            },
+            "ip_allowlist": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "access_log": {
+              "type": "object",
+              "description": "必须全 false：8001 与隧道侧同规则",
+              "properties": {
+                "uri": {
+                  "const": false
+                },
+                "query": {
+                  "const": false
+                },
+                "body": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        "sms_device": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ops": {
+      "type": "object",
+      "properties": {
+        "alert": {
+          "type": "object",
+          "description": "告警与每日摘要；复用企微智能机器人通道，不新增入口",
+          "properties": {
+            "disk_warn_pct": {
+              "type": "integer",
+              "description": "与 storage.capacity.disk_warn_pct 同值，两处必须一致"
+            },
+            "disk_block_pct": {
+              "type": "integer",
+              "description": "与 storage.capacity.disk_min_free_pct 同值，两处必须一致"
+            },
+            "channel": {
+              "const": "wecom_robot"
+            },
+            "webhook_ref": {
+              "type": "string"
+            },
+            "daily_digest_at": {
+              "type": "string",
+              "description": "每日定时推送时间（默认 09:30），只推状态码与数字"
+            },
+            "on_events": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "BACKUP_FAIL",
+                  "DISK_BLOCK",
+                  "INTEGRITY_FAIL",
+                  "RESTORE_STARTED",
+                  "FREEZE_ACTIVE",
+                  "ALERT_SEND_FAIL"
+                ]
+              },
+              "description": "即时推送事件"
+            }
+          }
+        },
+        "telemetry": {
+          "type": "object",
+          "description": "出厂 enabled:false；只报错误码，不报 last_error 原文与任何自由文本",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "allowed_fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "properties": {
+        "secret_rotation_days": {
+          "type": "integer"
+        },
+        "config_signature": {
+          "type": "object",
+          "description": "启动强校验；签名缺失或校验失败 → 拒绝启动并报 CFG-5002。签名密钥只存在机构机器（DPAPI），我方不持有。",
+          "properties": {
+            "required": {
+              "const": true
+            },
+            "algo": {
+              "const": "hmac-sha256"
+            },
+            "key_ref": {
+              "type": "string"
+            },
+            "signed_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          }
+        },
+        "config_approval": {
+          "type": "object",
+          "description": "授权变更在本机二次确认并留痕（一期无云端审批流）",
+          "properties": {
+            "channel": {
+              "type": "string"
+            },
+            "approver_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "log_ref": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "moneyCent": {
+      "type": "integer",
+      "description": "金额，单位＝分（禁止浮点元）"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601，必须带时区"
+    }
+  }
+}

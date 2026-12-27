@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.invoice-system.local/v1/org_select_ticket.schema.json",
+  "title": "OrgSelectTicket v1",
+  "description": "主体点选凭证（路线图 v3.0 §3.7）。一次性、绑定 user_id + task_ref + org_id，不绑 chat_id；TTL 5 分钟；卡片必带 task_digest 并二次确认；代点必须留痕。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ticket_id",
+    "user_id",
+    "task_ref",
+    "org_id",
+    "tenant_id",
+    "issued_at",
+    "expire_at",
+    "state",
+    "issued_by",
+    "task_digest",
+    "source"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "org_select_ticket/1"
+    },
+    "ticket_id": {
+      "type": "string",
+      "minLength": 22,
+      "description": "一次性凭证（随机 ≥128bit，不可猜）；同一 task_ref 同时只允许一张 issued。minLength 22 为 128bit 随机数的 base64url 长度下界（见 README 含糊清单）"
+    },
+    "user_id": {
+      "type": "string",
+      "description": "发起人；兑换时必须一致"
+    },
+    "task_ref": {
+      "type": "string",
+      "description": "关联任务号（task_id 或待建任务临时号）"
+    },
+    "org_id": {
+      "type": "string",
+      "description": "被点选的主体"
+    },
+    "tenant_id": {
+      "type": "string",
+      "description": "机构（跨机构校验收口）"
+    },
+    "issued_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "expire_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "TTL 5 分钟"
+    },
+    "state": {
+      "enum": ["issued", "redeemed", "revoked", "expired"]
+    },
+    "issued_by": {
+      "type": "string",
+      "description": "出票人；manual 通道必填，等于代点操作者"
+    },
+    "redeemed_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "redeemed_by": {
+      "type": "string",
+      "description": "兑换人；不强制等于 user_id，但不等时必须填 proxy_reason"
+    },
+    "redeem_mode": {
+      "enum": ["self", "proxy"],
+      "description": "self＝本人点选；proxy＝他人代点，台账标「代点」"
+    },
+    "proxy_reason": {
+      "type": "string",
+      "description": "redeem_mode=proxy 时必填"
+    },
+    "task_digest": {
+      "type": "object",
+      "description": "卡片展示与二次确认用，防止点错卡片 {buyer_name, amount_with_tax, task_ref_tail6}",
+      "required": ["buyer_name", "amount_with_tax", "task_ref_tail6"],
+      "properties": {
+        "buyer_name": {
+          "type": "string"
+        },
+        "amount_with_tax": {
+          "$ref": "#/$defs/moneyCent"
+        },
+        "task_ref_tail6": {
+          "type": "string",
+          "pattern": "^.{6}$",
+          "description": "task_ref 末 6 位"
+        }
+      }
+    },
+    "source": {
+      "enum": ["private_chat", "local_page", "manual"],
+      "description": "点选入口形态；三者 org_id 效力相同"
+    },
+    "chat_id_at_issue": {
+      "type": "string",
+      "description": "仅审计留痕，不参与校验"
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601，必须带时区"
+    },
+    "moneyCent": {
+      "type": "integer",
+      "description": "价税合计，单位＝分（禁止浮点元）"
+    }
+  }
+}

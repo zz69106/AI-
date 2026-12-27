@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.invoice-system.local/v1/auth_state.schema.json",
+  "title": "AuthState v1",
+  "description": "登录态契约（路线图 v3.0 §3.3，M4 → M2 / M3 / 运维）。契约级禁令：不存在 code / sms_code / verify_code 字段，任何层级都不得承载码值。ticket 相关字段为待法务确认的暂定条款（A-10）。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "provider",
+    "state",
+    "session_id",
+    "chrome_profile_id",
+    "cdp_port",
+    "launched_at",
+    "last_probe_at",
+    "last_probe_result",
+    "risk_level",
+    "degrade_policy",
+    "trace_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "auth_state/1"
+    },
+    "provider": {
+      "enum": ["lemon", "etax", "both"]
+    },
+    "state": {
+      "enum": ["VALID", "EXPIRING", "INVALID", "RELOCKING", "BLOCKED"]
+    },
+    "session_id": {
+      "type": "string",
+      "description": "会话标识（非 cookie 本身）"
+    },
+    "chrome_profile_id": {
+      "type": "string",
+      "description": "常驻 profile 标识"
+    },
+    "cdp_port": {
+      "const": 9222,
+      "description": "固定 9222（独立启动 + CDP 常驻，否则会话 cookie 丢失）"
+    },
+    "launched_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Chrome 启动时间"
+    },
+    "cookie_expires_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "会话过期预估"
+    },
+    "last_probe_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "最近探测时间"
+    },
+    "last_probe_result": {
+      "type": "string",
+      "description": "探测结论：白名单枚举 ok / login_required / risk_blocked / network_error / unknown。出现非枚举自由文本时须按 §3.6 脱敏，脱敏失败只存 last_probe_result_sha256（校验规则 AUTH_PROBE_RESULT_FREETEXT）"
+    },
+    "last_probe_result_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "自由文本脱敏失败时的替代存法"
+    },
+    "relogin": {
+      "type": "object",
+      "description": "重登过程 {attempt, started_at, finished_at, result, fail_code}",
+      "properties": {
+        "attempt": {
+          "type": "integer"
+        },
+        "started_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "finished_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "result": {
+          "type": "string"
+        },
+        "fail_code": {
+          "$ref": "#/$defs/errorCode"
+        }
+      }
+    },
+    "ticket": {
+      "type": "object",
+      "description": "验证码请求与确认（暂定条款，待 A-10 法务意见）。本对象不含任何码值字段。",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "requested_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "delivered_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "confirmed_by": {
+          "type": "string"
+        },
+        "confirmed_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "code_present": {
+          "type": "boolean",
+          "description": "仅表达「已收到且已由本人填入」，不得由读取码值以外的方式推断，也不得反推"
+        },
+        "code_ttl_sec": {
+          "type": "integer"
+        },
+        "confirm_dialog": {
+          "type": "object",
+          "description": "确认弹窗只允许四个要素：提示语、企业名称、发起人姓名、申请时间。不得显示码值、可复制的码或一键填入以外的含码路径。",
+          "required": ["masked_hint", "org_name", "requester_name", "requested_at"],
+          "additionalProperties": false,
+          "properties": {
+            "masked_hint": {
+              "type": "string",
+              "description": "固定提示语「已收到 1 条验证码」，不显示位数、不显示任何位"
+            },
+            "org_name": {
+              "type": "string"
+            },
+            "requester_name": {
+              "type": "string"
+            },
+            "requested_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          }
+        }
+      }
+    },
+    "risk_level": {
+      "enum": ["normal", "elevated"],
+      "description": "频控 / 风控特征"
+    },
+    "degrade_policy": {
+      "type": "string",
+      "description": "失效时的处置策略标识"
+    },
+    "trace_id": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601，必须带时区"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "errorCode": {
+      "type": "string",
+      "pattern": "^(GW|DIST|ORC|INV|LM|AUTH|ARCH|CFG)-[0-9A-Za-z]{2,8}$",
+      "description": "归一到 §3.5 错误码族"
+    }
+  }
+}

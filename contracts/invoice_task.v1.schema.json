@@ -1,0 +1,488 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.invoice-system.local/v1/invoice_task.schema.json",
+  "title": "InvoiceTask v1",
+  "description": "开票任务契约（路线图 v3.0 §3.2 / §3.2.1，M2 内部 + 台账 + 存档）。金额一律为分（整数）；终态之间不可互转；UNKNOWN 只能人工对账落定；org_id 只能来自点选凭证且写入即不可变。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "task_id",
+    "trace_id",
+    "event_id",
+    "tenant_id",
+    "org_id",
+    "seller_name",
+    "seller_tax_no",
+    "invoice_type",
+    "buyer_name",
+    "buyer_tax_no",
+    "buyer_source",
+    "items",
+    "amount_total",
+    "tax_total",
+    "amount_with_tax",
+    "raw_command",
+    "parsed_by",
+    "redact_applied",
+    "state",
+    "state_history",
+    "degraded",
+    "confirm_mode",
+    "attempt",
+    "max_attempt",
+    "model_input_hash",
+    "model_output_hash",
+    "tool_calls",
+    "archive_state",
+    "created_at",
+    "updated_at",
+    "terminal_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "invoice_task/1"
+    },
+    "task_id": {
+      "type": "string",
+      "description": "UUID，任务主键"
+    },
+    "trace_id": {
+      "type": "string",
+      "description": "同会话事件"
+    },
+    "event_id": {
+      "type": "string",
+      "description": "来源 msgid（唯一约束）"
+    },
+    "tenant_id": {
+      "type": "string",
+      "description": "机构 ID（一机构一套，仍保留字段）"
+    },
+    "org_id": {
+      "type": ["string", "null"],
+      "description": "开票主体。只能来自点选凭证的兑换结果（§3.7），不得来自模型、指令文本或默认值；写入即 immutable，org_bound_at / org_source 同锁。NEED_ORG 未绑定时为 null。"
+    },
+    "org_bound_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "主体绑定时间，与 org_id 同锁"
+    },
+    "org_source": {
+      "enum": ["private_chat", "local_page", "manual"],
+      "description": "主体来源，与 org_id 同锁；model 不在枚举内（模型携带的 org_id 一律丢弃记 INV-2005）"
+    },
+    "org_pending": {
+      "type": "object",
+      "description": "NEED_ORG 期间的等待窗口 {since, expire_at}，到期强制落 EXPIRED",
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expire_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "seller_name": {
+      "type": "string",
+      "description": "销方名称"
+    },
+    "seller_tax_no": {
+      "type": "string",
+      "description": "销方税号（随发票，属发票内容）"
+    },
+    "invoice_type": {
+      "enum": ["数电普票", "数电专票"],
+      "description": "票种；文档仅给出中文枚举字面量（见 README 含糊清单）"
+    },
+    "buyer_name": {
+      "type": "string",
+      "description": "购方名称"
+    },
+    "buyer_tax_no": {
+      "type": "string",
+      "description": "购方税号"
+    },
+    "buyer_address": {
+      "type": "string"
+    },
+    "buyer_bank": {
+      "type": "string",
+      "description": "开户行及账号"
+    },
+    "buyer_contact": {
+      "type": "string",
+      "description": "联系人（个人信息，按最小化采集）"
+    },
+    "buyer_source": {
+      "enum": ["profile", "history", "manual"],
+      "description": "购方取数来源，便于追责"
+    },
+    "items": {
+      "type": "array",
+      "description": "明细行 [{line_no, name, spec, unit, qty, unit_price, tax_rate, amount, tax_amount, policy_flag}]；金额取不含税、精度到分",
+      "items": {
+        "type": "object",
+        "required": ["line_no", "name"],
+        "properties": {
+          "line_no": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "number"
+          },
+          "unit_price": {
+            "$ref": "#/$defs/moneyCent",
+            "description": "单价，单位＝分（锁键指纹按分取值）"
+          },
+          "tax_rate": {
+            "type": "number",
+            "description": "税率（文档未定义取值形态，见 README 含糊清单）"
+          },
+          "amount": {
+            "$ref": "#/$defs/moneyCent",
+            "description": "行不含税金额，单位＝分"
+          },
+          "tax_amount": {
+            "$ref": "#/$defs/moneyCent",
+            "description": "行税额，单位＝分"
+          },
+          "policy_flag": {
+            "type": ["string", "boolean"],
+            "description": "政策标识（文档未定义类型与取值，见 README 含糊清单）"
+          }
+        }
+      }
+    },
+    "amount_total": {
+      "$ref": "#/$defs/moneyCent",
+      "description": "不含税合计，单位＝分"
+    },
+    "tax_total": {
+      "$ref": "#/$defs/moneyCent",
+      "description": "税额合计，单位＝分"
+    },
+    "amount_with_tax": {
+      "$ref": "#/$defs/moneyCent",
+      "description": "价税合计，单位＝分"
+    },
+    "raw_command": {
+      "type": "string",
+      "description": "指令原文，仅在台账与存档，不进模型"
+    },
+    "parsed_by": {
+      "enum": ["model", "rule"]
+    },
+    "model_confidence": {
+      "type": "number",
+      "description": "解析置信度，低置信必须转澄清"
+    },
+    "redact_applied": {
+      "const": true,
+      "description": "送模型前是否已脱敏（必须 true）"
+    },
+    "state": {
+      "$ref": "#/$defs/state",
+      "description": "对外只读；终态之间不可互转（§3.2.1）"
+    },
+    "state_history": {
+      "type": "array",
+      "description": "状态迁移留痕 [{state, at, by, reason, evidence_ref}]",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["state", "at"],
+        "properties": {
+          "state": {
+            "$ref": "#/$defs/state"
+          },
+          "at": {
+            "$ref": "#/$defs/timestamp"
+          },
+          "by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "evidence_ref": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "lock_key": {
+      "$ref": "#/$defs/sha256",
+      "description": "sha256(corpid + org_id + 指令指纹)，不含 user_id、不含 chat_id；NEED_ORG 期间不写该字段"
+    },
+    "lock_owner": {
+      "type": "string",
+      "description": "记录 chat_id 与 user_id，仅展示与追溯，不参与锁判定"
+    },
+    "duplicate_confirmed": {
+      "type": "boolean",
+      "description": "经 INV-3001 确认后新建的「合法同额第二张」标记"
+    },
+    "lock_expires_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "锁到期（5 分钟窗口）"
+    },
+    "suspend": {
+      "type": "object",
+      "description": "挂起 {reason: WAIT_AUTH 或 MANUAL, since, resume_deadline, attempts}；挂起期间禁自动重试",
+      "properties": {
+        "reason": {
+          "enum": ["WAIT_AUTH", "MANUAL"]
+        },
+        "since": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "resume_deadline": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "attempts": {
+          "type": "integer"
+        }
+      }
+    },
+    "reconcile": {
+      "type": "object",
+      "description": "UNKNOWN 落定依据 {by, at, evidence, conclusion}：税局查询 / CLI 回执",
+      "properties": {
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "conclusion": {
+          "type": "string",
+          "description": "对账结论（文档未定义枚举，见 README 含糊清单）"
+        }
+      }
+    },
+    "degraded": {
+      "type": "boolean",
+      "description": "是否在本地存档只读应急态产生；K1 正常态恒为 false"
+    },
+    "quote_id": {
+      "type": "string",
+      "description": "试算单号（QUOTED 后必填）"
+    },
+    "quote_result": {
+      "type": "object",
+      "description": "税额 / 价税合计 / 校验结果摘要"
+    },
+    "confirm_mode": {
+      "enum": ["always", "threshold"],
+      "description": "按 Config"
+    },
+    "confirmed_by": {
+      "type": "string",
+      "description": "确认人 user_id（必须在授权名单）"
+    },
+    "confirmed_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "draft_ref": {
+      "type": "string",
+      "description": "草稿引用（提交前）；有 draft_ref 不算已提交"
+    },
+    "remote_task_file": {
+      "type": ["string", "null"],
+      "description": "柠檬云任务文件（重试必须复用）；一旦产生即代表提交已发起"
+    },
+    "remote_request_id": {
+      "type": "string"
+    },
+    "invoice_no": {
+      "type": "string"
+    },
+    "invoice_date": {
+      "type": "string"
+    },
+    "pdf_path": {
+      "$ref": "#/$defs/relativePath",
+      "description": "本地存档内相对路径（相对 storage.local_archive.path，含年份目录），不存绝对路径"
+    },
+    "ofd_path": {
+      "$ref": "#/$defs/relativePath"
+    },
+    "xml_path": {
+      "$ref": "#/$defs/relativePath"
+    },
+    "pdf_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "tax_bureau_code": {
+      "type": "string",
+      "description": "税局返回码（枚举化；文档未列具体枚举值）"
+    },
+    "tax_bureau_msg": {
+      "type": "string",
+      "description": "税局返回文本，入库前按 §3.6 强制脱敏；脱敏失败不存原文"
+    },
+    "tax_bureau_msg_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "原文哈希（脱敏失败时的替代存法）"
+    },
+    "attempt": {
+      "type": "integer"
+    },
+    "max_attempt": {
+      "type": "integer"
+    },
+    "last_error_code": {
+      "$ref": "#/$defs/errorCode",
+      "description": "归一化错误码（§3.5）"
+    },
+    "model_input_hash": {
+      "$ref": "#/$defs/sha256",
+      "description": "模型交互留痕（不存原文）"
+    },
+    "model_output_hash": {
+      "$ref": "#/$defs/sha256"
+    },
+    "tool_calls": {
+      "type": "array",
+      "description": "工具调用留痕 [{tool, args_hash, result_code, at, ms}]",
+      "items": {
+        "type": "object",
+        "required": ["tool"],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "args_hash": {
+            "$ref": "#/$defs/sha256"
+          },
+          "result_code": {
+            "$ref": "#/$defs/errorCode"
+          },
+          "at": {
+            "$ref": "#/$defs/timestamp"
+          },
+          "ms": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "archive_state": {
+      "enum": ["PENDING", "ARCHIVED", "ARCHIVE_FAILED", "CONFLICT"],
+      "description": "写入本地存档的落盘状态（v2.5 由 sync_state 更名）"
+    },
+    "lifecycle": {
+      "type": "object",
+      "description": "与任务 state 解耦，终态后仍可写 {state, related_invoice_no, reason, changed_by, changed_at, evidence}",
+      "properties": {
+        "state": {
+          "enum": ["valid", "voided", "red_flushed", "corrected"]
+        },
+        "related_invoice_no": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "changed_by": {
+          "type": "string"
+        },
+        "changed_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      }
+    },
+    "lifecycle_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "enum": ["valid", "voided", "red_flushed", "corrected"]
+          },
+          "at": {
+            "$ref": "#/$defs/timestamp"
+          },
+          "by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "evidence_ref": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "updated_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "terminal_at": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "description": "终态时间；非终态时为 null（文档将三时间字段统一标为必填，非终态无法给值，见 README 含糊清单）"
+    }
+  },
+  "$defs": {
+    "state": {
+      "enum": [
+        "RECEIVED",
+        "PARSED",
+        "NEED_CLARIFY",
+        "NEED_ORG",
+        "QUOTED",
+        "DRAFTED",
+        "AWAIT_CONFIRM",
+        "WAIT_AUTH",
+        "SUBMITTING",
+        "FAILED_RETRYABLE",
+        "UNKNOWN",
+        "SUCCEEDED",
+        "FAILED_FINAL",
+        "CANCELLED",
+        "EXPIRED"
+      ]
+    },
+    "moneyCent": {
+      "type": "integer",
+      "description": "金额，单位＝分（禁止浮点元）"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601，必须带时区"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "pattern": "^(?![A-Za-z]:)(?![\\\\/])",
+      "description": "相对 storage.local_archive.path 的路径，不得为绝对路径"
+    },
+    "errorCode": {
+      "type": "string",
+      "pattern": "^(GW|DIST|ORC|INV|LM|AUTH|ARCH|CFG)-[0-9A-Za-z]{2,8}$"
+    }
+  }
+}
