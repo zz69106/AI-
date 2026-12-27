@@ -1,0 +1,12 @@
+# 凭据文件，绝不提交
+config.local.json
+
+# 探针产物（含 chatid / userid / media_id，按需自行归档）
+results/
+
+# 日志与缓存
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,7 @@
+# 官方企业微信智能机器人 SDK（长连接）
+wecom-aibot-python-sdk>=1.0.2
+
+# 说明：
+# 1) 其余依赖（websockets / aiohttp / pyee / cryptography / certifi）由上面这个包自动装。
+# 2) P4 的 --http-draft 只是打印一份 requests 草案，不执行请求，所以不强制装 requests。
+#    如确实要试 HTTP 方案，再单独：pip install requests

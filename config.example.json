@@ -1,0 +1,7 @@
+{
+  "bot_id": "填测试机器人的 bot_id",
+  "secret": "填测试机器人的 secret",
+  "test_userid": "可选：P3 主动发起用的测试成员 userid",
+  "test_chatid": "可选：测试群 chatid，P4 --send-to 可用",
+  "note": "复制成 config.local.json 后使用；只在测试机器人上跑，不要提交、不要发群"
+}
