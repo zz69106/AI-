@@ -84,6 +84,12 @@ PAGE_HTML = """<!doctype html>
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  /* 会话绑定表：固定列宽，长消息只在本列内省略，不挤占「已绑定单位」与操作按钮。 */
+  table.bindings { table-layout: fixed; }
+  table.bindings .session-name, table.bindings .msg-preview {
+    display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  table.bindings .msg-time { color: var(--muted); font-size: 12px; white-space: nowrap; }
   tr.clickable { cursor: pointer; }
   tr.clickable:hover { background: #fafbfc; }
   pre.detail { margin: 4px 0 0; padding: 8px; background: #f7f8fa; border-radius: 6px;
@@ -412,7 +418,7 @@ PAGE_HTML = """<!doctype html>
       if (!since) return;
       var parsed = Date.parse(since);
       if (isNaN(parsed)) return;
-      node.textContent = duration((now - parsed) / 1000);
+      node.textContent = duration((now - parsed) / 1000) + (node.getAttribute("data-suffix") || "");
     });
   }
 
@@ -420,6 +426,19 @@ PAGE_HTML = """<!doctype html>
     if (!iso) return "—";
     var date = new Date(iso);
     return isNaN(date.getTime()) ? iso : date.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  // 相对时间（「3 分钟前」），悬停用 title 显示绝对时间；由 tick() 每秒自增。
+  function relSpan(iso) {
+    var label = "—";
+    if (iso) {
+      var parsed = Date.parse(iso);
+      label = isNaN(parsed) ? iso : duration((Date.now() - parsed) / 1000) + "前";
+    }
+    return el("span", {
+      class: "age", "data-since": iso || "", "data-suffix": "前",
+      title: fmtTime(iso), text: label
+    });
   }
 
   function actionButton(name, taskId) {
@@ -770,9 +789,17 @@ PAGE_HTML = """<!doctype html>
       view.appendChild(el("div", { class: "empty", text: "系统还没有见过任何会话；等群里或单聊有人说话后再来看。" }));
       return;
     }
-    var head = el("tr", null, ["会话", "类型", "最近活跃", "已绑定单位", "操作"].map(function (text) {
+    var head = el("tr", null, ["会话", "类型", "最近活跃", "最近消息", "已绑定单位", "操作"].map(function (text) {
       return el("th", { text: text });
     }));
+    var cols = el("colgroup", null,
+      el("col", { style: "width:18%" }),
+      el("col", { style: "width:56px" }),
+      el("col", { style: "width:116px" }),
+      el("col", { style: "width:26%" }),
+      el("col"),
+      el("col", { style: "width:64px" })
+    );
     var body = el("tbody");
     data.sessions.forEach(function (session) {
       var badgeClass = session.scope === "all" ? "badge required" : (session.scope === "org" ? "badge ok" : "badge");
@@ -780,17 +807,23 @@ PAGE_HTML = """<!doctype html>
         if (event) event.stopPropagation();
         openBindingDialog(session);
       };
+      var last = session.last_message || {};
+      var preview = last.preview || "（暂无消息）";
       var row = el("tr", { class: "clickable" },
-        el("td", { text: session.name }),
+        el("td", { title: session.name }, el("span", { class: "session-name", text: session.name })),
         el("td", null, el("span", { class: "badge", text: session.chat_type === "group" ? "群" : "单聊" })),
         el("td", { text: fmtTime(session.last_active_at) }),
+        el("td", null,
+          el("span", { class: "msg-preview", title: preview, text: preview }),
+          el("div", { class: "msg-time" }, relSpan(last.at))
+        ),
         el("td", null, el("span", { class: badgeClass, text: session.bound_label })),
         el("td", null, el("button", { class: "link", text: "管理", onclick: open }))
       );
       row.addEventListener("click", open);
       body.appendChild(row);
     });
-    view.appendChild(el("table", null, el("thead", null, head), body));
+    view.appendChild(el("table", { class: "bindings" }, cols, el("thead", null, head), body));
   }
 
   function bindingPayload(extra) {

@@ -67,6 +67,59 @@ def _audit_actions(app) -> list[str]:
         ]
 
 
+def _insert_ledger(
+    app,
+    *,
+    event_id: str,
+    chat_type: str = "group",
+    chat_id: str = "chat-1",
+    user_id: str = "zhangsan",
+    msg_type: str = "text",
+    text: str | None = None,
+    received_at: str = "2026-12-27T05:59:00.000+00:00",
+) -> None:
+    """直接写一条入站台账（只用于构造「最近消息」数据，不经过模型）。
+
+    ``msg_ledger`` 的会话键：群聊看 ``chat_id``、单聊看 ``user_id``；
+    单聊的 ``chat_id`` 按企微协议恒为空串。
+    """
+    with app.db.transaction() as tx:
+        tx.execute(
+            """
+            INSERT INTO msg_ledger (
+                event_id, trace_id, corpid, agent_id, chat_id, chat_type, chat_name,
+                user_id, user_name, msg_type, source, idempotency_key, raw_hash,
+                text, text_sha256, lane, decision, decision_code, task_id,
+                reply_state, received_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                f"tr-{event_id}",
+                "ww-test-corp",
+                "1000002",
+                "" if chat_type == "single" else chat_id,
+                chat_type,
+                "测试群" if chat_type == "group" else None,
+                user_id,
+                "张三" if chat_type == "group" else None,
+                msg_type,
+                "ws",
+                f"ww-test-corp:{(user_id if chat_type == 'single' else chat_id)}:{event_id}",
+                "0" * 64,
+                text,
+                None,
+                "transaction",
+                "accepted",
+                None,
+                None,
+                "sent",
+                received_at,
+                received_at,
+            ),
+        )
+
+
 # --- 1. 新会话首次对话的提示文案 ---------------------------------------------
 
 
@@ -325,6 +378,144 @@ def test_binding_writes_require_login(tmp_path):
         assert payload["error"]["code"] == "CONSOLE_UNAUTHORIZED"
         with app.db.transaction() as tx:
             assert tx.execute("SELECT COUNT(*) AS n FROM chat_org_binding").fetchone()["n"] == 0
+    finally:
+        server.stop()
+        app.close()
+
+
+# --- 7. 「最近消息」列 -------------------------------------------------------
+
+
+def _age_existing_messages(app, received_at: str = "2026-12-27T05:50:00.000+00:00") -> None:
+    """把装配阶段写入的台账时间整体提前，便于用固定时钟断言「最近一条」。"""
+    with app.db.transaction() as tx:
+        tx.execute("UPDATE msg_ledger SET received_at = ?", (received_at,))
+
+
+def test_recent_message_uses_latest_row_for_group_and_single(tmp_path):
+    app = _prepare(tmp_path)
+    server = start_console(app)
+    try:
+        _age_existing_messages(app)
+        _insert_ledger(
+            app, event_id="lm-g-old", text="杭州甲公司",
+            received_at="2026-12-27T05:57:00.000+00:00",
+        )
+        _insert_ledger(
+            app, event_id="lm-g-new", text="杭州乙公司",
+            received_at="2026-12-27T05:59:00.000+00:00",
+        )
+        _insert_ledger(
+            app, event_id="lm-s-new", chat_type="single", user_id="zhangsan",
+            text="杭州丙公司", received_at="2026-12-27T05:58:00.000+00:00",
+        )
+
+        client = Client(server)
+        client.login()
+        status, _, payload = client.get("/api/chat-bindings")
+        assert status == 200
+
+        group = _session(payload, "group")
+        assert group["last_message"]["preview"] == "杭州乙公司"
+        assert group["last_message"]["is_text"] is True
+        assert group["last_message"]["truncated"] is False
+        assert group["last_message"]["at"] == "2026-12-27T05:59:00.000+00:00"
+        # 固定时钟 now=06:00:00Z，最近一条 05:59 → 60 秒。
+        assert group["last_message"]["age_seconds"] == 60
+
+        # 单聊同样按 user_id 聚合，取最新一条。
+        single = _session(payload, "single")
+        assert single["last_message"]["preview"] == "杭州丙公司"
+        assert single["last_message"]["at"] == "2026-12-27T05:58:00.000+00:00"
+    finally:
+        server.stop()
+        app.close()
+
+
+def test_recent_message_truncates_at_40_chars(tmp_path):
+    app = _prepare(tmp_path)
+    server = start_console(app)
+    try:
+        _age_existing_messages(app)
+        _insert_ledger(
+            app, event_id="lm-long", text="单" * 41,
+            received_at="2026-12-27T05:59:30.000+00:00",
+        )
+        _insert_ledger(
+            app, event_id="lm-exact", chat_type="single", user_id="zhangsan", text="字" * 40,
+            received_at="2026-12-27T05:59:30.000+00:00",
+        )
+
+        client = Client(server)
+        client.login()
+        _, _, payload = client.get("/api/chat-bindings")
+
+        group = _session(payload, "group")["last_message"]
+        assert group["preview"] == "单" * 40 + "…"
+        assert group["truncated"] is True
+
+        # 刚好 40 个字不截断，也不加省略号。
+        single = _session(payload, "single")["last_message"]
+        assert single["preview"] == "字" * 40
+        assert single["truncated"] is False
+    finally:
+        server.stop()
+        app.close()
+
+
+def test_recent_message_shows_type_label_for_non_text(tmp_path):
+    app = _prepare(tmp_path)
+    server = start_console(app)
+    try:
+        _age_existing_messages(app)
+        _insert_ledger(
+            app, event_id="lm-image", msg_type="image",
+            received_at="2026-12-27T05:59:10.000+00:00",
+        )
+        _insert_ledger(
+            app, event_id="lm-file", chat_type="single", user_id="zhangsan", msg_type="file",
+            received_at="2026-12-27T05:59:10.000+00:00",
+        )
+        _insert_ledger(
+            app, event_id="lm-voice", chat_id="chat-2", msg_type="voice",
+            received_at="2026-12-27T05:59:10.000+00:00",
+        )
+
+        client = Client(server)
+        client.login()
+        _, _, payload = client.get("/api/chat-bindings")
+
+        assert _session(payload, "group")["last_message"]["preview"] == "图片"
+        assert _session(payload, "single")["last_message"]["preview"] == "文件"
+        chat2 = [item for item in payload["sessions"] if item["chat_id"] == "chat-2"]
+        assert chat2 and chat2[0]["last_message"]["preview"] == "语音"
+        assert all(item["last_message"]["is_text"] is False for item in payload["sessions"])
+    finally:
+        server.stop()
+        app.close()
+
+
+def test_recent_message_empty_when_no_text_body(tmp_path):
+    """台账里没有可展示的正文（如闲聊车道按 D-17 不存正文）→（暂无消息）。"""
+    app = _prepare(tmp_path)
+    server = start_console(app)
+    try:
+        _age_existing_messages(app)
+        _insert_ledger(
+            app, event_id="lm-empty", text=None,
+            received_at="2026-12-27T05:59:40.000+00:00",
+        )
+
+        client = Client(server)
+        client.login()
+        _, _, payload = client.get("/api/chat-bindings")
+
+        group = _session(payload, "group")["last_message"]
+        assert group["preview"] == "（暂无消息）"
+        assert group["is_text"] is False
+        # 时间仍取最新一条消息，便于判断会话是否还活着。
+        assert group["at"] == "2026-12-27T05:59:40.000+00:00"
+        assert _session(payload, "single")["last_message"]["preview"] == "（暂无消息）"
     finally:
         server.stop()
         app.close()

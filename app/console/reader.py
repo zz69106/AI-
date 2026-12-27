@@ -56,6 +56,21 @@ LEDGER_DEFAULT_LIMIT = 50
 AUDIT_DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
 
+#: 「最近消息」列：正文最多展示 40 个字，超出截断并加省略号（按字符数，不按字节）。
+LAST_MESSAGE_MAX_CHARS = 40
+LAST_MESSAGE_EMPTY = "（暂无消息）"
+#: 非文本消息只显示类型名，不展示任何媒体内容。
+MSG_TYPE_LABELS: dict[str, str] = {
+    "image": "图片",
+    "file": "文件",
+    "voice": "语音",
+    "video": "视频",
+    "event": "事件",
+    "mixed": "图文",
+    "stream": "流式消息",
+    "unsupported": "其他消息",
+}
+
 _TASK_COLUMNS = """
     t.task_id, t.state, t.buyer_name, t.buyer_tax_no, t.seller_name, t.org_id,
     t.invoice_type, t.amount_with_tax, t.created_at, t.updated_at, t.terminal_at,
@@ -111,6 +126,36 @@ def _loads(raw: Any) -> Any:
         return json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         return None
+
+
+def _last_message_preview(msg_type: Any, text: Any) -> dict[str, Any]:
+    """「最近消息」列展示值：文本给正文（超 40 字截断），非文本给类型名。
+
+    台账对闲聊车道只存摘要不存正文（D-17），所以 ``msg_type='text'`` 也可能
+    没有 ``text``；这种情况与「还没收到过可展示的消息」一样显示
+    ``（暂无消息）``，不猜测内容。
+    """
+    kind = str(msg_type or "")
+    if kind == "text":
+        body = str(text or "").strip()
+        if not body:
+            return {"preview": LAST_MESSAGE_EMPTY, "is_text": False, "truncated": False}
+        truncated = len(body) > LAST_MESSAGE_MAX_CHARS
+        preview = body[:LAST_MESSAGE_MAX_CHARS] + ("…" if truncated else "")
+        return {"preview": preview, "is_text": True, "truncated": truncated}
+    return {
+        "preview": MSG_TYPE_LABELS.get(kind, "其他消息"),
+        "is_text": False,
+        "truncated": False,
+    }
+
+
+def _age_seconds(at: Any, now: datetime) -> int:
+    """消息距现在多少秒；时间缺失或不合法时按 0 处理（前端只做相对展示）。"""
+    try:
+        return int(max((now - parse_iso(str(at))).total_seconds(), 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _parse_bound(value: str, *, end: bool) -> str:
@@ -214,9 +259,12 @@ class ConsoleReader:
         """看板「会话绑定」页：系统见过的会话 + 当前绑定 + 可选主体清单。
 
         * 会话来自 ``msg_ledger``（群按 ``chat_id``、单聊按 ``user_id``），按最近活跃倒序；
+        * ``last_message`` 取该会话**最新一条**入站消息（``received_at`` 倒序、``event_id``
+          兜底），文本给正文（超 40 字截断），非文本给类型名；
         * 绑定来自 ``chat_org_binding``（只读 active 行），名称取 ``org_catalog.seller_name``；
         * **不返回税号**：``org_id`` 只作为前端勾选值，不展示；主体只显示企业名称。
         """
+        now = self.clock.now()
         with self._conn() as conn:
             orgs = [
                 {"org_id": str(row["org_id"]), "seller_name": str(row["seller_name"])}
@@ -235,6 +283,7 @@ class ConsoleReader:
                         SELECT chat_type,
                                CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END AS session_key,
                                chat_id, user_id, chat_name, user_name, received_at,
+                               msg_type, text,
                                ROW_NUMBER() OVER (
                                    PARTITION BY chat_type,
                                                 CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END
@@ -242,7 +291,8 @@ class ConsoleReader:
                                ) AS rn
                           FROM msg_ledger
                     )
-                    SELECT chat_type, session_key, chat_id, user_id, chat_name, user_name, received_at
+                    SELECT chat_type, session_key, chat_id, user_id, chat_name, user_name,
+                           received_at, msg_type, text
                       FROM seen
                      WHERE rn = 1 AND session_key <> ''
                      ORDER BY received_at DESC, session_key
@@ -309,6 +359,12 @@ class ConsoleReader:
                     "session_key": key[1],
                     "name": name,
                     "last_active_at": row["received_at"],
+                    "last_message": {
+                        "msg_type": str(row["msg_type"] or ""),
+                        **_last_message_preview(row["msg_type"], row["text"]),
+                        "at": row["received_at"],
+                        "age_seconds": _age_seconds(row["received_at"], now),
+                    },
                     "scope": bucket["scope"],
                     "bindings": bucket["bindings"],
                     "bound_label": label,
@@ -316,7 +372,7 @@ class ConsoleReader:
             )
 
         return {
-            "now": iso(self.clock.now()),
+            "now": iso(now),
             "note": (
                 "会话绑定只是「这个群能用哪几家」，不等于给人授权；"
                 "人还得被授权才能开。"
