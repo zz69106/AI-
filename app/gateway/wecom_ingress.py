@@ -214,6 +214,8 @@ class WeComAibotIngress:
         )
         self._reconnect_attempt = 0
         self._stopped = False
+        if client is not None:
+            self.attach_client(client)
 
     # --- 装配 ---------------------------------------------------------------
 
