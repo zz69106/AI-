@@ -34,6 +34,7 @@ from app.storage.repo_archive import ArchiveRepo
 from app.storage.repo_backup import BackupRepo
 from app.storage.repo_binding import ChatBindingRepo
 from app.storage.repo_health import HealthRepo
+from app.storage.repo_last_message import ChatLastMessageRepo
 from app.storage.repo_ledger import LedgerRepo
 from app.storage.repo_org import OrgRepo
 from app.storage.repo_task import TaskRepo
@@ -49,6 +50,7 @@ class App:
     ledger: LedgerRepo
     orgs: OrgRepo
     bindings: ChatBindingRepo
+    last_messages: ChatLastMessageRepo
     health: HealthRepo
     archive_repo: ArchiveRepo
     backup_repo: BackupRepo
@@ -101,6 +103,7 @@ def boot(
     ledger = LedgerRepo()
     orgs = OrgRepo()
     bindings = ChatBindingRepo()
+    last_messages = ChatLastMessageRepo()
     archive_repo = ArchiveRepo()
     backup_repo = BackupRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
@@ -152,6 +155,7 @@ def boot(
         settings=settings,
         clock=active_clock,
         sink=sink or ConsoleReplySink(),
+        last_messages=last_messages,
     )
     return App(
         config=loaded,
@@ -161,6 +165,7 @@ def boot(
         ledger=ledger,
         orgs=orgs,
         bindings=bindings,
+        last_messages=last_messages,
         health=health,
         archive_repo=archive_repo,
         backup_repo=backup_repo,

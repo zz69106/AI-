@@ -19,19 +19,22 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S6 本机看板（路线图 §2.10）：[docs/S6-本机看板.md](docs/S6-本机看板.md)
 - S7 群 / 单聊 → 开票主体匹配库：[docs/S7-群与单聊主体绑定.md](docs/S7-群与单聊主体绑定.md)
 - S8 单聊入口放开（T-6 通过后）：[docs/S8-单聊入口.md](docs/S8-单聊入口.md)
+- S9 会话识别与别名（回调没有群名，本机起别名）：[docs/S9-会话识别与别名.md](docs/S9-会话识别与别名.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
   + [0003_console.sql](app/storage/migrations/0003_console.sql)
   + [0004_chat_binding.sql](app/storage/migrations/0004_chat_binding.sql)
   + [0005_org_credentials.sql](app/storage/migrations/0005_org_credentials.sql)
+  + [0006_chat_alias.sql](app/storage/migrations/0006_chat_alias.sql)
+  + [0007_chat_last_message.sql](app/storage/migrations/0007_chat_last_message.sql)
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 322 passed
+python -m pytest -q tests                            # 348 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key

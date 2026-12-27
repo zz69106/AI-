@@ -24,7 +24,9 @@ from app.domain.states import ALL_STATES
 from app.errors import AppError
 from app.orchestrator.money import yuan
 from app.orchestrator.pipeline import mask_name
+from app.storage.repo_alias import ChatAliasRepo
 from app.storage.repo_health import HealthRepo
+from app.storage.repo_last_message import ChatLastMessageRepo
 
 # 看板必须显式包含的四类（即使为 0 也要出现在响应里）
 REQUIRED_STATES: tuple[str, ...] = ("NEED_ORG", "WAIT_AUTH", "UNKNOWN", "FAILED_RETRYABLE")
@@ -59,6 +61,8 @@ MAX_LIMIT = 500
 #: 「最近消息」列：正文最多展示 40 个字，超出截断并加省略号（按字符数，不按字节）。
 LAST_MESSAGE_MAX_CHARS = 40
 LAST_MESSAGE_EMPTY = "（暂无消息）"
+#: 会话显示名允许从最近消息「推断」的最大长度（更长的内容只留在最近消息列）。
+NAME_HINT_MAX_CHARS = 20
 #: 非文本消息只显示类型名，不展示任何媒体内容。
 MSG_TYPE_LABELS: dict[str, str] = {
     "image": "图片",
@@ -97,28 +101,6 @@ def _mask_tax_no(value: str | None) -> str:
     return f"{text[:4]}{'*' * (len(text) - 8)}{text[-4:]}"
 
 
-def _tail6(value: Any) -> str:
-    text = str(value or "").strip()
-    return text[-6:] if len(text) >= 6 else text
-
-
-def _session_name(chat_type: str, chat_id: Any, user_id: Any, chat_name: Any, user_name: Any) -> str:
-    """会话展示名：有名字用名字，没名字给「未命名群 · 尾号 XXXXXX」。
-
-    企微的单聊/群都可能拿不到名称（机器人没被授权读取群资料），此时用尾号
-    让人能对上群，而不是显示一串内部 id。
-    """
-    if chat_type == "group":
-        name = str(chat_name or "").strip()
-        if name:
-            return name
-        return f"未命名群 · 尾号 {_tail6(chat_id)}"
-    name = str(user_name or "").strip()
-    if name:
-        return name
-    return f"未命名单聊 · 尾号 {_tail6(user_id)}"
-
-
 def _loads(raw: Any) -> Any:
     if raw in (None, ""):
         return None
@@ -128,11 +110,14 @@ def _loads(raw: Any) -> Any:
         return None
 
 
-def _last_message_preview(msg_type: Any, text: Any) -> dict[str, Any]:
+def _last_message_preview(
+    msg_type: Any, text: Any, truncated: bool | None = None
+) -> dict[str, Any]:
     """「最近消息」列展示值：文本给正文（超 40 字截断），非文本给类型名。
 
-    台账对闲聊车道只存摘要不存正文（D-17），所以 ``msg_type='text'`` 也可能
-    没有 ``text``；这种情况与「还没收到过可展示的消息」一样显示
+    新表 ``chat_last_message`` 已经保存「打码 + 前 40 字」，并用 ``truncated``
+    标记是否截断；回退到 ``msg_ledger`` 时（闲聊车道不存正文，D-17）这里自行判断。
+    ``msg_type='text'`` 却没有正文时与「还没收到过可展示的消息」一样显示
     ``（暂无消息）``，不猜测内容。
     """
     kind = str(msg_type or "")
@@ -140,9 +125,10 @@ def _last_message_preview(msg_type: Any, text: Any) -> dict[str, Any]:
         body = str(text or "").strip()
         if not body:
             return {"preview": LAST_MESSAGE_EMPTY, "is_text": False, "truncated": False}
-        truncated = len(body) > LAST_MESSAGE_MAX_CHARS
-        preview = body[:LAST_MESSAGE_MAX_CHARS] + ("…" if truncated else "")
-        return {"preview": preview, "is_text": True, "truncated": truncated}
+        was_truncated = len(body) > LAST_MESSAGE_MAX_CHARS if truncated is None else bool(truncated)
+        preview_body = body[:LAST_MESSAGE_MAX_CHARS]
+        preview = preview_body + ("…" if was_truncated else "")
+        return {"preview": preview, "is_text": True, "truncated": was_truncated}
     return {
         "preview": MSG_TYPE_LABELS.get(kind, "其他消息"),
         "is_text": False,
@@ -158,6 +144,67 @@ def _age_seconds(at: Any, now: datetime) -> int:
         return 0
 
 
+def session_tail(identifier: str, width: int = 6) -> str:
+    """会话标识的后 ``width`` 位（chat_id / user_id 都可能很长，只用于辨认）。"""
+    text = str(identifier or "").strip()
+    return text[-width:] if text else ""
+
+
+def _name_hint(text: Any) -> str | None:
+    """从最近消息里取一个「可能是单位名」的短文本，用作会话显示名提示。
+
+    只接受单行、长度不超过 ``NAME_HINT_MAX_CHARS`` 的文本：长指令（如
+    「帮我开一张…」）不当名字用。这里只是展示层猜测，不参与任何业务判定。
+    """
+    body = str(text or "").strip()
+    if not body:
+        return None
+    line = body.splitlines()[0].strip()
+    if not line or len(line) > NAME_HINT_MAX_CHARS:
+        return None
+    return line
+
+
+def session_label(
+    chat_type: str,
+    *,
+    alias: str | None = None,
+    chat_name: str | None = None,
+    user_name: str | None = None,
+    session_key: str = "",
+    last_message_text: str | None = None,
+) -> dict[str, str]:
+    """看板会话显示名：**别名 > 台账名称 > 最近消息推断 > 未命名 · 尾号**。
+
+    真机回调没有群名/成员名（见 docs/S9-会话识别与别名.md），所以 ``chat_name`` /
+    ``user_name`` 通常为空；这时用最近一条短消息当辨认提示（例如往群里发
+    「昌邑德勤」认群），仍没有就落到「未命名群 / 单聊 · 尾号 XXXXXX」。
+    小字完整 ID 由前端展示，服务端只负责给出可读名字。
+    """
+    alias_text = str(alias or "").strip()
+    if alias_text:
+        return {"name": alias_text, "name_source": "alias"}
+    if chat_type == "group":
+        label = str(chat_name or "").strip()
+        if label:
+            return {"name": label, "name_source": "chat_name"}
+        hint = _name_hint(last_message_text)
+        if hint:
+            return {"name": hint, "name_source": "last_message"}
+        return {
+            "name": f"未命名群 · 尾号 {session_tail(session_key) or '——'}",
+            "name_source": "fallback",
+        }
+    label = str(user_name or "").strip()
+    if label:
+        return {"name": label, "name_source": "user_name"}
+    hint = _name_hint(last_message_text)
+    if hint:
+        return {"name": hint, "name_source": "last_message"}
+    return {
+        "name": f"未命名单聊 · 尾号 {session_tail(session_key) or '——'}",
+        "name_source": "fallback",
+    }
 def _parse_bound(value: str, *, end: bool) -> str:
     """``since`` / ``until`` 参数：支持 ``YYYY-MM-DD`` 与带时区 ISO-8601。"""
     text = str(value or "").strip()
@@ -199,6 +246,8 @@ class ConsoleReader:
         self.settings = settings
         self.clock = clock
         self.health = HealthRepo()
+        self.aliases = ChatAliasRepo()
+        self.last_messages = ChatLastMessageRepo()
 
     # --- 连接 ---------------------------------------------------------------
 
@@ -259,8 +308,9 @@ class ConsoleReader:
         """看板「会话绑定」页：系统见过的会话 + 当前绑定 + 可选主体清单。
 
         * 会话来自 ``msg_ledger``（群按 ``chat_id``、单聊按 ``user_id``），按最近活跃倒序；
-        * ``last_message`` 取该会话**最新一条**入站消息（``received_at`` 倒序、``event_id``
-          兜底），文本给正文（超 40 字截断），非文本给类型名；
+        * ``last_message`` 优先取 ``chat_last_message``（闲聊 / 被拒 / 事件也有正文，
+          已打码、最多 40 字），没有时回退 ``msg_ledger`` 最新一条；
+        * 显示名优先级：别名 > 台账名称 > 最近消息推断 > ``未命名群 / 单聊 · 尾号``；
         * 绑定来自 ``chat_org_binding``（只读 active 行），名称取 ``org_catalog.seller_name``；
         * **不返回税号**：``org_id`` 只作为前端勾选值，不展示；主体只显示企业名称。
         """
@@ -282,8 +332,7 @@ class ConsoleReader:
                     WITH seen AS (
                         SELECT chat_type,
                                CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END AS session_key,
-                               chat_id, user_id, chat_name, user_name, received_at,
-                               msg_type, text,
+                               chat_id, user_id, received_at, msg_type, text,
                                ROW_NUMBER() OVER (
                                    PARTITION BY chat_type,
                                                 CASE WHEN chat_type = 'group' THEN chat_id ELSE user_id END
@@ -291,14 +340,33 @@ class ConsoleReader:
                                ) AS rn
                           FROM msg_ledger
                     )
-                    SELECT chat_type, session_key, chat_id, user_id, chat_name, user_name,
-                           received_at, msg_type, text
-                      FROM seen
-                     WHERE rn = 1 AND session_key <> ''
-                     ORDER BY received_at DESC, session_key
+                    SELECT s.chat_type, s.session_key, s.chat_id, s.user_id, s.received_at,
+                           s.msg_type, s.text,
+                           (SELECT m.chat_name FROM msg_ledger m
+                             WHERE m.chat_type = s.chat_type
+                               AND (CASE WHEN m.chat_type = 'group' THEN m.chat_id ELSE m.user_id END)
+                                   = s.session_key
+                               AND m.chat_name IS NOT NULL AND trim(m.chat_name) <> ''
+                             ORDER BY m.received_at DESC, m.event_id DESC
+                             LIMIT 1) AS chat_name,
+                           (SELECT m.user_name FROM msg_ledger m
+                             WHERE m.chat_type = s.chat_type
+                               AND (CASE WHEN m.chat_type = 'group' THEN m.chat_id ELSE m.user_id END)
+                                   = s.session_key
+                               AND m.user_name IS NOT NULL AND trim(m.user_name) <> ''
+                             ORDER BY m.received_at DESC, m.event_id DESC
+                             LIMIT 1) AS user_name
+                      FROM seen s
+                     WHERE s.rn = 1 AND s.session_key <> ''
+                     ORDER BY s.received_at DESC, s.session_key
                     """
                 )
             ]
+            # 名称可能只出现在部分帧里：上面按会话取「最近一次非空名称」，
+            # 而不是只取最近一条消息的 chat_name（会话最后一条恰好没名字时不会把名字抹掉）。
+            aliases = self.aliases.all(conn, self.tenant_id)
+            # 「最近消息」优先新表（闲聊 / 被拒也有正文），没有时回退 msg_ledger。
+            recent_messages = self.last_messages.all(conn, self.tenant_id)
             binding_rows = [
                 dict(row)
                 for row in conn.execute(
@@ -338,36 +406,54 @@ class ConsoleReader:
             key = (chat_type, str(row["session_key"]))
             bucket = grouped.get(key) or {"scope": "none", "bindings": []}
             if bucket["scope"] == "all":
-                label = "全绑定（本机构全部生效主体）"
+                bound_label = "全绑定（本机构全部生效主体）"
             elif bucket["bindings"]:
-                label = "、".join(item["seller_name"] for item in bucket["bindings"])
+                bound_label = "、".join(item["seller_name"] for item in bucket["bindings"])
             else:
-                label = "未绑定"
-            if chat_type == "group":
-                name = _session_name(
-                    "group", row["chat_id"], "", row["chat_name"], ""
-                )
+                bound_label = "未绑定"
+            alias_text = aliases.get(key)
+            recent = recent_messages.get(key)
+            if recent is not None:
+                msg_type = str(recent["msg_type"] or "")
+                msg_text = str(recent["text"] or "")
+                msg_truncated = bool(recent["truncated"])
+                last_at = recent["received_at"]
             else:
-                name = _session_name(
-                    "single", "", row["user_id"], "", row["user_name"]
-                )
+                # 回退台账：闲聊车道在台账里没有正文（D-17），只能显示「（暂无消息）」。
+                msg_type = str(row["msg_type"] or "")
+                msg_text = str(row["text"] or "")
+                msg_truncated = None
+                last_at = row["received_at"]
+            name_label = session_label(
+                chat_type,
+                alias=alias_text,
+                chat_name=row["chat_name"],
+                user_name=row["user_name"],
+                session_key=key[1],
+                last_message_text=msg_text if msg_type == "text" else None,
+            )
             items.append(
                 {
                     "chat_type": chat_type,
                     "chat_id": str(row["chat_id"] or ""),
                     "user_id": str(row["user_id"] or ""),
                     "session_key": key[1],
-                    "name": name,
-                    "last_active_at": row["received_at"],
+                    "display_id": key[1],
+                    "name": name_label["name"],
+                    "name_source": name_label["name_source"],
+                    "alias": alias_text or None,
+                    "ledger_chat_name": str(row["chat_name"] or ""),
+                    "ledger_user_name": str(row["user_name"] or ""),
+                    "last_active_at": last_at,
                     "last_message": {
-                        "msg_type": str(row["msg_type"] or ""),
-                        **_last_message_preview(row["msg_type"], row["text"]),
-                        "at": row["received_at"],
-                        "age_seconds": _age_seconds(row["received_at"], now),
+                        "msg_type": msg_type,
+                        **_last_message_preview(msg_type, msg_text, msg_truncated),
+                        "at": last_at,
+                        "age_seconds": _age_seconds(last_at, now),
                     },
                     "scope": bucket["scope"],
                     "bindings": bucket["bindings"],
-                    "bound_label": label,
+                    "bound_label": bound_label,
                 }
             )
 

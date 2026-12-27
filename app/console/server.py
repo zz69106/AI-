@@ -11,7 +11,7 @@
 | GET | ``/s/<code>`` | 能力 URL（短链码本身即凭据，只在本机回环可达） |
 | GET | ``/api/{board,todo,tasks,tasks/<id>,health,audit,audit/actions,meta,chat-bindings,orgs}`` | 需会话 |
 | POST | ``/api/actions/{resend_pdf,regenerate_short_link,reconcile_unknown,backfill}`` | 需会话 |
-| POST | ``/api/chat-bindings/{save,remove,clear,scope-all}`` | 需会话 |
+| POST | ``/api/chat-bindings/{save,remove,clear,scope-all,alias,alias-clear}`` | 需会话 |
 | POST | ``/api/orgs/{save,status,delete,bind-sessions,reveal-password}`` | 需会话 |
 
 **除四个任务动作、会话绑定写操作与单位库写操作外全部 GET**；未知路径 404，已知路径用错方法 405。
@@ -84,6 +84,8 @@ BINDING_ACTION_ROUTES = frozenset(
         "/api/chat-bindings/remove",
         "/api/chat-bindings/clear",
         "/api/chat-bindings/scope-all",
+        "/api/chat-bindings/alias",
+        "/api/chat-bindings/alias-clear",
     }
 )
 #: 单位库写操作：同一套登录态 / 同源 JSON / 审计要求。
@@ -524,6 +526,26 @@ class _Handler(BaseHTTPRequestHandler):
                 confirm=payload.get("confirm") is True,
                 ip=ip,
             )
+        elif path == "/api/chat-bindings/alias":
+            alias = payload.get("alias")
+            if not isinstance(alias, str):
+                return self._error(
+                    HTTPStatus.BAD_REQUEST, "CONSOLE_BAD_REQUEST", "alias 必须是字符串"
+                )
+            result = actions.chat_alias_set(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                user_id=payload.get("user_id"),
+                alias=alias,
+                ip=ip,
+            )
+        elif path == "/api/chat-bindings/alias-clear":
+            result = actions.chat_alias_clear(
+                chat_type=str(payload.get("chat_type") or ""),
+                chat_id=payload.get("chat_id"),
+                user_id=payload.get("user_id"),
+                ip=ip,
+            )
         else:                                                        # pragma: no cover - 路由已限定
             return self._not_found()
         return self._send_json({"ok": True, "result": result})
@@ -727,6 +749,20 @@ class ConsoleServer:
                 + "、".join(missing_org)
                 + "，迁移 0005）：先跑 python -m app.cli migrate",
                 doc_ref="§2.10",
+                exit_code=2,
+            )
+        if "chat_alias" not in tables:
+            raise AppError(
+                "CONSOLE_SCHEMA_OUTDATED",
+                "运行库缺少 chat_alias（迁移 0006）：先跑 python -m app.cli migrate",
+                doc_ref="S9",
+                exit_code=2,
+            )
+        if "chat_last_message" not in tables:
+            raise AppError(
+                "CONSOLE_SCHEMA_OUTDATED",
+                "运行库缺少 chat_last_message（迁移 0007）：先跑 python -m app.cli migrate",
+                doc_ref="S9",
                 exit_code=2,
             )
 

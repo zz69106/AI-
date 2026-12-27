@@ -81,8 +81,12 @@ def _insert_ledger(
     """直接写一条入站台账（只用于构造「最近消息」数据，不经过模型）。
 
     ``msg_ledger`` 的会话键：群聊看 ``chat_id``、单聊看 ``user_id``；
-    单聊的 ``chat_id`` 按企微协议恒为空串。
+    单聊的 ``chat_id`` 按企微协议恒为空串。同时写 ``chat_last_message``，
+    模拟真实入站（闲聊 / 被拒消息也会更新最近消息缓存）。
     """
+    body = str(text or "")
+    stored = body[:40]
+    truncated = 1 if len(body) > 40 else 0
     with app.db.transaction() as tx:
         tx.execute(
             """
@@ -114,6 +118,30 @@ def _insert_ledger(
                 None,
                 None,
                 "sent",
+                received_at,
+                received_at,
+            ),
+        )
+        tx.execute(
+            """
+            INSERT INTO chat_last_message (
+                tenant_id, chat_type, chat_id, user_id, msg_type, text,
+                truncated, received_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, chat_type, chat_id, user_id) DO UPDATE SET
+                msg_type = excluded.msg_type, text = excluded.text,
+                truncated = excluded.truncated, received_at = excluded.received_at,
+                updated_at = excluded.updated_at
+             WHERE excluded.received_at >= chat_last_message.received_at
+            """,
+            (
+                app.settings.tenant_id,
+                chat_type,
+                "" if chat_type == "single" else chat_id,
+                user_id if chat_type == "single" else "",
+                msg_type,
+                stored,
+                truncated,
                 received_at,
                 received_at,
             ),
@@ -387,9 +415,14 @@ def test_binding_writes_require_login(tmp_path):
 
 
 def _age_existing_messages(app, received_at: str = "2026-12-27T05:50:00.000+00:00") -> None:
-    """把装配阶段写入的台账时间整体提前，便于用固定时钟断言「最近一条」。"""
+    """把装配阶段写入的消息整体提前，便于用固定时钟断言「最近一条」。
+
+    同时清空 ``chat_last_message``：这些用例用 ``_insert_ledger`` 自行构造数据，
+    清空后才能覆盖「新表没有、回退台账」的分支。
+    """
     with app.db.transaction() as tx:
         tx.execute("UPDATE msg_ledger SET received_at = ?", (received_at,))
+        tx.execute("DELETE FROM chat_last_message")
 
 
 def test_recent_message_uses_latest_row_for_group_and_single(tmp_path):

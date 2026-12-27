@@ -33,6 +33,7 @@ from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import ORG_PENDING_MINUTES, InvoicePipeline
 from app.orchestrator.slots import IntentOutcome
 from app.storage.db import Database
+from app.storage.repo_last_message import ChatLastMessageRepo
 from app.storage.repo_ledger import LedgerRepo
 
 _INDEX_RE = re.compile(r"^[0-9]{1,3}$")
@@ -125,6 +126,7 @@ class SessionGateway:
         settings: Any,
         clock: Clock,
         sink: ReplySink,
+        last_messages: ChatLastMessageRepo | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
@@ -134,10 +136,14 @@ class SessionGateway:
         self.settings = settings
         self.clock = clock
         self.sink = sink
+        self.last_messages = last_messages or ChatLastMessageRepo()
 
     def ingest(self, frame: Mapping[str, Any]) -> IngestResult:
         now = iso(self.clock.now())
         event = build_event(frame, now=now)
+        # 所有入站消息都更新「最近消息」缓存（含闲聊 / 被拒 / 事件）；
+        # 它不是审计、不进模型上下文，每会话只留最新一条。
+        self._remember_last_message(event, now)
 
         rejection = self._guard(event)
         if rejection is not None:
@@ -529,6 +535,29 @@ class SessionGateway:
         )
 
     # --- 内部 ---------------------------------------------------------------
+
+    def _remember_last_message(self, event: Mapping[str, Any], now: str) -> None:
+        """更新「最近消息」缓存：失败不影响主链路，但没有会话键的消息无法归属。
+
+        注意：这里**不写审计、不做业务判断**。正文由仓储层先打码再截断，
+        每会话只保留最新一条；事件（enter_chat 等）同样适用。
+        """
+        chat_type = str(event.get("chat_type") or "")
+        if chat_type not in ("group", "single") or not event_session_key(event):
+            return
+        with self.db.transaction() as tx:
+            self.last_messages.upsert(
+                tx,
+                tenant_id=self.settings.tenant_id,
+                chat_type=chat_type,
+                # 会话口径与 chat_org_binding 一致：群只给 chat_id、单聊只给 user_id。
+                chat_id=str(event.get("chat_id") or "") if chat_type == "group" else "",
+                user_id=str(event.get("user_id") or "") if chat_type == "single" else "",
+                msg_type=str(event.get("msg_type") or ""),
+                text=str(event.get("text") or ""),
+                received_at=str(event.get("received_at") or now),
+                now=now,
+            )
 
     def _guard(self, event: Mapping[str, Any]) -> AppError | None:
         try:
