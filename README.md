@@ -52,6 +52,28 @@ python -m app.cli serve-console --config var/dev.config.json --key-file var/dev.
 # 口令同时写在 var/console-token.txt，每次启动覆盖、仅本机可读
 ```
 
+## 交付安装包（S10）
+
+```bash
+# 组装 Windows 离线安装包（联网拉嵌入式 Python 与 win_amd64 wheel）
+python scripts/deploy/build_bundle.py --version 1.0.0
+# 产物 dist/AIInvoice-Setup-1.0.0.zip（约 16MB；装完约 40MB）
+
+# 完全离线构建
+python scripts/deploy/build_bundle.py --version 1.0.0 \
+  --python-zip /path/python-3.13.7-embed-amd64.zip --wheels-dir /path/wheels
+
+# 装好后自检（Windows 上运行）
+bin\doctor.cmd            # 等价：python -m app.deploy.doctor --root ... --data-dir ...
+```
+
+客户侧只有三步：解压 zip → 双击 `setup.cmd` → 运行 `bin\setup-config.cmd` 填配置。
+安装目录 `%LOCALAPPDATA%\AIInvoice`（仅当前用户、免管理员），数据在 `data\`，
+升级与卸载都不删。凭据走 `DpapiSecretProvider`（Windows DPAPI；
+非 Windows 降级本机密钥 + AES-256-GCM），库里只存密文。
+
+方案与验收清单：[docs/S10-一键部署方案.md](docs/S10-一键部署方案.md)
+
 S4 的只读工具默认是 stub（`lemon.mode=stub`）。切真实现、只跑到草稿不提交的完整步骤见
 [docs/S4-真只读工具.md](docs/S4-真只读工具.md)；本机单工具验证用：
 

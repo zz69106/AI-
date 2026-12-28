@@ -1,0 +1,5 @@
+# 生产运行时依赖（pytest 等开发依赖不进安装包）
+# 约束：全部必须有 win_amd64 / py3-none-any 预编译 wheel，客户机器不做编译。
+jsonschema>=4.0
+wecom-aibot-python-sdk>=1.0.2,<2
+cryptography>=42
