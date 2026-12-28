@@ -36,9 +36,10 @@ MASK = "••••••"
 DEFAULT_KEY_NAME = "console-secret.key"
 _KEY_BYTES = 32
 _NONCE_BYTES = 12
-_AAD = b"invoice-console/org-password/v1"
-#: DPAPI 的额外熵：即使别的程序拿到同一用户的 DPAPI 上下文，也要知道这串才能解。
-_DPAPI_ENTROPY = b"invoice-console/org-password/v1"
+#: 用途命名空间：同时作为 AES-GCM 的 AAD 与 DPAPI 的额外熵。
+#: 不同用途（单位库密码 / 部署凭据库）必须用不同命名空间，密文不可互换。
+DEFAULT_NAMESPACE = b"invoice-console/org-password/v1"
+_DPAPI_ENTROPY = DEFAULT_NAMESPACE
 #: CRYPTPROTECT_UI_FORBIDDEN：后台服务不允许弹任何 UI。
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
@@ -70,7 +71,7 @@ def _blob_from_bytes(data: bytes) -> tuple[_DataBlob, ctypes.Array]:
     return blob, buffer
 
 
-def _dpapi_protect(plaintext: bytes) -> bytes:  # pragma: no cover - 仅在 Windows 执行
+def _dpapi_protect(plaintext: bytes, entropy_bytes: bytes = _DPAPI_ENTROPY) -> bytes:  # pragma: no cover - 仅在 Windows 执行
     from ctypes import wintypes
 
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -89,7 +90,7 @@ def _dpapi_protect(plaintext: bytes) -> bytes:  # pragma: no cover - 仅在 Wind
     kernel32.LocalFree.restype = ctypes.c_void_p
 
     data_in, _keep_in = _blob_from_bytes(plaintext)
-    entropy, _keep_entropy = _blob_from_bytes(_DPAPI_ENTROPY)
+    entropy, _keep_entropy = _blob_from_bytes(entropy_bytes)
     data_out = _DataBlob()
     ok = crypt32.CryptProtectData(
         ctypes.byref(data_in),
@@ -108,7 +109,7 @@ def _dpapi_protect(plaintext: bytes) -> bytes:  # pragma: no cover - 仅在 Wind
         kernel32.LocalFree(ctypes.cast(data_out.pbData, ctypes.c_void_p))
 
 
-def _dpapi_unprotect(ciphertext: bytes) -> bytes:  # pragma: no cover - 仅在 Windows 执行
+def _dpapi_unprotect(ciphertext: bytes, entropy_bytes: bytes = _DPAPI_ENTROPY) -> bytes:  # pragma: no cover - 仅在 Windows 执行
     from ctypes import wintypes
 
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -127,7 +128,7 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:  # pragma: no cover - 仅在 W
     kernel32.LocalFree.restype = ctypes.c_void_p
 
     data_in, _keep_in = _blob_from_bytes(ciphertext)
-    entropy, _keep_entropy = _blob_from_bytes(_DPAPI_ENTROPY)
+    entropy, _keep_entropy = _blob_from_bytes(entropy_bytes)
     data_out = _DataBlob()
     ok = crypt32.CryptUnprotectData(
         ctypes.byref(data_in),
@@ -153,9 +154,16 @@ class SecretCipher:
     用来覆盖"非 Windows 降级"和"未知前缀/损坏密文"这两类路径。
     """
 
-    def __init__(self, *, key_path: Path | str, backend: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        key_path: Path | str,
+        backend: str | None = None,
+        namespace: str | bytes = DEFAULT_NAMESPACE,
+    ) -> None:
         self.key_path = Path(key_path)
         self.backend = backend or ("dpapi" if dpapi_available() else "localkey")
+        self.namespace = namespace.encode("utf-8") if isinstance(namespace, str) else bytes(namespace)
         if self.backend not in ("dpapi", "localkey"):
             raise ValueError(f"未知的密码加密后端：{self.backend!r}")
 
@@ -192,7 +200,7 @@ class SecretCipher:
                     exit_code=2,
                 )
             try:
-                sealed = _dpapi_protect(text.encode("utf-8"))
+                sealed = _dpapi_protect(text.encode("utf-8"), self.namespace)
             except OSError as exc:
                 raise AppError(
                     "ORG_PASSWORD_ENCRYPT_FAILED",
@@ -205,7 +213,7 @@ class SecretCipher:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         nonce = secrets.token_bytes(_NONCE_BYTES)
-        sealed = AESGCM(key).encrypt(nonce, text.encode("utf-8"), _AAD)
+        sealed = AESGCM(key).encrypt(nonce, text.encode("utf-8"), self.namespace)
         return LOCAL_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
 
     def decrypt(self, token: str) -> str:
@@ -221,7 +229,7 @@ class SecretCipher:
                 )
             try:
                 sealed = base64.urlsafe_b64decode(raw[len(DPAPI_PREFIX):].encode("ascii"))
-                return _dpapi_unprotect(sealed).decode("utf-8")
+                return _dpapi_unprotect(sealed, self.namespace).decode("utf-8")
             except (OSError, ValueError, binascii.Error, UnicodeDecodeError) as exc:
                 raise AppError(
                     "ORG_PASSWORD_DECRYPT_FAILED", DECRYPT_FAILED_MESSAGE, doc_ref="单位库"
@@ -249,7 +257,7 @@ class SecretCipher:
 
             nonce, sealed = packed[:_NONCE_BYTES], packed[_NONCE_BYTES:]
             try:
-                return AESGCM(key).decrypt(nonce, sealed, _AAD).decode("utf-8")
+                return AESGCM(key).decrypt(nonce, sealed, self.namespace).decode("utf-8")
             except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
                 raise AppError(
                     "ORG_PASSWORD_DECRYPT_FAILED", DECRYPT_FAILED_MESSAGE, doc_ref="单位库"

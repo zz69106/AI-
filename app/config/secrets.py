@@ -2,9 +2,10 @@
 
 契约只允许配置里出现引用名，因此代码里唯一的取值通道是 ``SecretProvider``：
 
-- ``EnvSecretProvider``：开发/测试用，``ref`` → 环境变量 ``INVOICE_SECRET_<REF>``；
-- ``DpapiSecretProvider``：Windows DPAPI（机器+用户绑定），**骨架未接入**，
-  取值即报 ``CFG-5001``——这是 M4/M5 的交付项，不在这里用假实现糊过去。
+- ``DpapiSecretProvider``（生产默认）：读本机凭据库 ``secrets/secrets.json``，
+  Windows 用 DPAPI 解密（绑定当前 Windows 用户），非 Windows 降级为
+  本机密钥文件 + AES-256-GCM（见 ``app/security/secret_store.py``）；
+- ``EnvSecretProvider``：仅开发/测试用，``ref`` → 环境变量 ``INVOICE_SECRET_<REF>``。
 
 生产模式（未显式 ``allow_env``）不允许回落到环境变量，避免"以为在用 DPAPI，其实读的是明文环境变量"。
 """
@@ -13,9 +14,11 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 
 from app.errors import AppError
+from app.security.secret_store import SecretStore
 
 ENV_PREFIX = "INVOICE_SECRET_"
 
@@ -47,24 +50,33 @@ class EnvSecretProvider:
 
 
 class DpapiSecretProvider:
-    """Windows DPAPI 取值（M4/M5 交付项）。"""
+    """本机凭据库取值：Windows DPAPI；非 Windows 降级为本机密钥 + AES-256-GCM。
+
+    构造不读盘（启动装配阶段不因"还没配置"就失败），真正取值时才校验库文件；
+    取不到时给的是"运行配置向导"的人话，而不是一串十六进制。
+    """
+
+    def __init__(
+        self,
+        store: SecretStore | None = None,
+        *,
+        path: str | Path | None = None,
+    ) -> None:
+        self.store = store or SecretStore(path)
 
     def get(self, ref: str) -> str:
-        raise AppError(
-            "CFG-5001",
-            f"DPAPI 取值未接入（ref={ref!r}）：骨架阶段不提供明文回落，见骨架方案 §4.3",
-            doc_ref="§3.4",
-        )
+        return self.store.get(ref)
+
+    def describe(self) -> dict[str, Any]:
+        return self.store.describe()
 
 
-def resolve_provider(*, allow_env: bool) -> SecretProvider | None:
-    """返回可用的取值通道；都没有则返回 None（启动不失败，但任何 ``*_ref`` 都无法解析）。
+def resolve_provider(*, allow_env: bool) -> SecretProvider:
+    """返回取值通道：``allow_env`` 时用环境变量（仅开发/测试），否则读本机凭据库。
 
     显式 ``allow_env`` 优先于平台判断：Windows 本机联调 S1 长连接时也需要用环境变量
-    临时注入机器人 Secret；生产模式不传 ``allow_env``，Windows 仍走 DPAPI。
+    临时注入机器人 Secret；生产模式不传 ``allow_env``，一律走 DPAPI 凭据库。
     """
     if allow_env:
         return EnvSecretProvider()
-    if os.name == "nt":
-        return DpapiSecretProvider()
-    return None
+    return DpapiSecretProvider()

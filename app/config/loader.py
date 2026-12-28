@@ -37,7 +37,14 @@ def _resolve_key(document: dict[str, Any], key_file: str | Path | None, provider
         return load_key_file(env_key)
     ref = ((document.get("security") or {}).get("config_signature") or {}).get("key_ref")
     if ref and provider is not None:
-        return provider.get(str(ref)).encode("utf-8")
+        try:
+            return provider.get(str(ref)).encode("utf-8")
+        except AppError as exc:
+            raise AppError(
+                "CFG-5002",
+                f"无法取得配置签名密钥：{exc.message}",
+                doc_ref="§3.4",
+            ) from exc
     raise AppError(
         "CFG-5002",
         f"无法取得配置签名密钥：请给 --key-file、设 {KEY_FILE_ENV}，或提供可解析的 key_ref",
