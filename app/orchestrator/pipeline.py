@@ -34,7 +34,16 @@ from app.clock import Clock, iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
 from app.gateway.reply import Reply
-from app.orchestrator.ports import AuthPort, ConfirmPort, ConfirmRequest, ConfirmResult, LemonPort
+from app.orchestrator.ports import (
+    AuthPort,
+    ConfirmPort,
+    ConfirmRequest,
+    ConfirmResult,
+    DraftPort,
+    DraftRequest,
+    DraftResult,
+    LemonPort,
+)
 from app.security.redact import redact
 from app.storage.db import Database
 from app.storage.repo_health import HealthRepo
@@ -123,6 +132,7 @@ class InvoicePipeline:
         clock: Clock,
         submit: ConfirmPort | None = None,
         auth: AuthPort | None = None,
+        draft: DraftPort | None = None,
     ) -> None:
         self.db = db
         self.sm = state_machine
@@ -137,6 +147,8 @@ class InvoicePipeline:
         # 提交端口与登录态端口都可注入；未装配时 confirm 直接拒绝，不拿桩糊过去
         self.submit = submit if submit is not None else getattr(lemon, "confirm", None)
         self.auth = auth
+        # 草稿端口：配置 lemon.mode=real 时由启动装配注入真 CLI，否则沿用 lemon（桩）
+        self.draft_port = draft
 
     def _now(self) -> str:
         return iso(self.clock.now())
@@ -405,28 +417,155 @@ class InvoicePipeline:
         )
 
     def draft(self, task_id: str) -> dict[str, Any]:
+        """生成草稿（预览 + 柠檬云任务文件）。
+
+        闸门：只有 ``QUOTED`` 可以生成草稿；已 ``DRAFTED`` 直接返回（幂等，不再调 CLI）。
+        ``lemon.mode=stub`` 时走桩（``STUB-D-…``，不落任何文件），行为与接线真 draft 之前一致；
+        ``mode=real`` 时由启动装配注入的真 CLI 适配器产出 ``task_file``。
+
+        失败处理（**状态不迁移**，任务留在 ``QUOTED`` 等改口径/重试）：
+        契约 v1 只允许 ``QUOTED → DRAFTED / CANCELLED``，没有 ``QUOTED → NEED_CLARIFY``，
+        所以"参数不全"用 ``last_error_code`` + ``draft_result`` 表达，不硬造非法迁移。
+
+        - ``INVALID_ARGUMENT`` / ``BUYER_NOT_FOUND``：确定失败，``detail.retryable=False``；
+        - ``RATE_LIMITED`` / ``CLI_FAILURE``：环境故障，可以原样重试。
+        """
         with self.db.transaction() as tx:
             task = self.tasks.load(tx, task_id)
-        draft_ref = self.lemon.draft(
+        state = task["state"]
+        if state == "DRAFTED":
+            return task                       # 幂等：同一任务不重复生成第二份
+        if state != "QUOTED":
+            raise AppError(
+                "DRAFT_STATE_INVALID",
+                f"任务当前状态 {state}，不允许生成草稿（只允许 QUOTED）",
+                doc_ref="§3.2.1",
+            )
+
+        request = self._draft_request(task)
+        request_hash = _sha256(
+            json.dumps(
+                {
+                    "org_id": request.org_id,
+                    "seller_tax_no": request.seller_tax_no,
+                    "buyer_name": request.buyer_name,
+                    "buyer_tax_no": request.buyer_tax_no,
+                    "invoice_type": request.invoice_type,
+                    "items": list(request.items),
+                    "amount_with_tax": request.amount_with_tax,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+        )
+        cached = task.get("draft_result") or {}
+        cached_file = str(cached.get("task_file") or "")
+        if (
+            cached.get("outcome") == "DRAFTED"
+            and cached.get("request_hash") == request_hash
+            and cached_file
+            and Path(cached_file).is_file()
+        ):
+            # 同一任务、同一槽位、任务文件还在：直接复用，绝不生成第二份
+            return self.sm.advance(
+                task_id, "DRAFTED", event="draft", by="system", patch={"draft_ref": cached_file}
+            )
+
+        port = self.draft_port if self.draft_port is not None else self.lemon
+        try:
+            result = port.draft(request)
+        except Exception as exc:              # noqa: BLE001 - 适配层异常按 CLI 故障处理
+            result = DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-DADPT",
+                message=f"草稿适配器异常：{type(exc).__name__}",
+                raw={"stage": "adapter", "exception": type(exc).__name__},
+            )
+
+        draft_result = redact(
             {
-                "quote_id": task["quote_id"],
-                "org_id": task["org_id"],
-                "buyer_name": task["buyer_name"],
-                "buyer_tax_no": task["buyer_tax_no"],
-                "items": task["items"],
-                "amount_with_tax": task["amount_with_tax"],
+                "outcome": result.outcome,
+                "retryable": result.retryable,
+                "error_code": result.error_code,
+                "message": result.message,
+                "validation_passed": result.validation_passed,
+                "validation_errors": list(result.validation_errors),
+                "task_status": str(result.raw.get("task_status") or ""),
+                "request_hash": request_hash,
+                # 只存路径与摘要：任务文件正文含税号/金额，属本机敏感数据
+                "task_file": result.task_file,
+                "provider": {"exit_code": result.exit_code, "timed_out": result.timed_out},
+                "preview": dict(result.preview_summary),
+                "generated_at": self._now(),
             }
         )
-        return self.sm.advance(
-            task_id, "DRAFTED", event="draft", by="system", patch={"draft_ref": draft_ref}
+
+        if result.outcome == "DRAFTED":
+            return self.sm.advance(
+                task_id,
+                "DRAFTED",
+                event="draft",
+                by="system",
+                patch={
+                    "draft_ref": result.draft_ref or result.task_file,
+                    "draft_result": draft_result,
+                    "last_error_code": None,
+                },
+            )
+
+        error_code = result.error_code or "LM-DUNKNOWN"
+        self.sm.note(
+            task_id,
+            patch={"last_error_code": error_code, "draft_result": draft_result},
+            actor="system",
+            action="draft.failed",
+            outcome="error",
+            error_code=error_code,
+            detail={
+                "state": state,
+                "outcome": result.outcome,
+                "retryable": result.retryable,
+                "validation_error_count": len(result.validation_errors),
+            },
+        )
+        raise AppError(
+            error_code,
+            result.message or "草稿生成失败",
+            doc_ref="§2.3",
+            detail={"retryable": result.retryable, "outcome": result.outcome},
+        )
+
+    def _draft_request(self, task: Mapping[str, Any]) -> DraftRequest:
+        """槽位 → 草稿入参。入参文件按 task_id 固定命名，重复生成只覆盖同一份。"""
+        workspace = str(getattr(self.settings.lemon, "workspace_dir", "") or "").strip()
+        base = Path(workspace) if workspace else (self.settings.archive_path / "lemon-workspace")
+        return DraftRequest(
+            task_id=str(task["task_id"]),
+            org_id=str(task.get("org_id") or ""),
+            seller_tax_no=str(task.get("seller_tax_no") or ""),
+            buyer_name=str(task.get("buyer_name") or ""),
+            buyer_tax_no=str(task.get("buyer_tax_no") or ""),
+            invoice_type=str(task.get("invoice_type") or ""),
+            items=tuple(task.get("items") or ()),
+            amount_with_tax=int(task.get("amount_with_tax") or 0),
+            input_path=base / f"draft-input-{task['task_id']}.json",
         )
 
     def request_confirm(self, task_id: str) -> tuple[dict[str, Any], Reply]:
         task = self.sm.advance(task_id, "AWAIT_CONFIRM", event="await_confirm", by="system")
+        draft = task.get("draft_result") or {}
+        if draft.get("task_file"):
+            preview = "票样已生成"
+        elif draft.get("validation_passed"):
+            preview = "票样为桩，未生成任务文件"
+        else:
+            preview = "票样待补"
         text = (
             f"待确认：{mask_name(task['buyer_name'])}｜{yuan(task['amount_with_tax'])}"
-            f"｜单号尾号 {task['task_id'][-6:]}。"
-            "请由授权确认人回复「确认」；不确认将超时失效。"
+            f"｜单号尾号 {task['task_id'][-6:]}｜{preview}。"
+            f"请在群里由发起人回复「{CONFIRM_TOKEN}」，再回复一次以最终提交；不确认将超时失效。"
         )
         return task, Reply(text=text, task_id=task_id)
 
@@ -726,14 +865,19 @@ class InvoicePipeline:
             patch: dict[str, Any] = {
                 "invoice_no": result.invoice_no,
                 "invoice_date": result.invoice_date,
-                "pdf_path": pdf_rel,
-                "ofd_path": ofd_rel,
-                "pdf_sha256": result.pdf_sha256,
                 "submit_result": submit_result,
                 "last_error_code": result.error_code or None,
                 "tax_bureau_code": str(result.raw.get("result_code") or ""),
                 "tax_bureau_msg": str(result.message or "")[:200],
             }
+            # 产物未落地时不要写空串：契约对 pdf_sha256 有 64 位十六进制格式约束，
+            # 且"已开票但文件没下下来"是合法状态（回群里提示人工下载即可）。
+            if pdf_rel:
+                patch["pdf_path"] = pdf_rel
+            if ofd_rel:
+                patch["ofd_path"] = ofd_rel
+            if result.pdf_sha256:
+                patch["pdf_sha256"] = result.pdf_sha256
             outcome_audit = "ok"
         elif result.outcome == "UNKNOWN":
             to_state = "UNKNOWN"

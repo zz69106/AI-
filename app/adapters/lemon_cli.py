@@ -1,10 +1,17 @@
-"""M3 适配层：真提交开票（柠檬云官方 CLI）。
+"""M3 适配层：真草稿（预览）与真提交开票（柠檬云官方 CLI）。
 
-argv 形态照搬 legacy ``lemoncli_mcp.py`` 的 ``lemon_confirm_invoice``：
+草稿 argv 照搬 legacy ``lemoncli_mcp.py`` 的 ``lemon_draft_invoice``：
 
     skill-launcher.exe run --workspace <ws> --cache-dir <cache> --target-version <v>
         --runtime-dir <runtime> --
-        issue-from-output --task-file <task_file> --confirm-preview --pretty --api-key <key>
+        issue-batch-invoice-info-check --input <draft-input.json> --pretty --api-key <key>
+
+提交 argv 照搬 legacy 的 ``lemon_confirm_invoice``：
+
+    ... -- issue-from-output --task-file <task_file> --confirm-preview --pretty --api-key <key>
+
+草稿与提交的**分工**：草稿只生成预览与任务文件（``task_file``），不开发票；
+提交拿同一个 ``task_file`` 才真正开票。因此草稿失败可以随便重试，提交失败不能。
 
 与 legacy 的差异（都是踩过的坑）：
 
@@ -28,10 +35,11 @@ import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from app.orchestrator.ports import ConfirmRequest, ConfirmResult
+from app.orchestrator.ports import ConfirmRequest, ConfirmResult, DraftRequest, DraftResult
 from app.security.redact import redact
 
 Runner = Callable[[Sequence[str], int], tuple[int, str, str]]
@@ -146,6 +154,151 @@ def _safe_filename(value: str) -> str:
     return cleaned or "invoice"
 
 
+# --- 草稿（预览）辅助 -------------------------------------------------------
+
+# CLI 把任务文件路径打在 stdout 的一行里（legacy 同款正则）
+_DRAFT_TASK_RE = re.compile(r"任务状态已保存到\s+(\S+?\.json)")
+
+# 购方查不到属于「确定失败」：改参数之前重试多少次都一样
+_BUYER_NOT_FOUND_MARKERS = (
+    "购方不存在",
+    "购买方不存在",
+    "企业不存在",
+    "未找到该企业",
+    "未查询到购方",
+    "查无此企业",
+    "纳税人识别号不存在",
+    "客户不存在",
+)
+
+# 数电票种 → 柠檬云 CLI 接受的 invoiceType
+_INVOICE_TYPE_OF_CLI = {
+    "数电专票": "增值税专用发票",
+    "数电普票": "普通发票",
+}
+
+
+def _stdout_json(stdout: str) -> dict[str, Any] | None:
+    """CLI 有时直接输出 JSON，有时前面混着提示文字，尽量取第一段完整 JSON（legacy 同款）。"""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        document = json.loads(text)
+        return document if isinstance(document, dict) else None
+    except ValueError:
+        pass
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_str:
+            if esc:
+                esc = False
+            elif char == "\\":
+                esc = True
+            elif char == '"':
+                in_str = False
+            continue
+        if char == '"':
+            in_str = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    parsed = json.loads(text[start : index + 1])
+                except ValueError:
+                    return None
+                return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _extract_task_file(
+    stdout: str, document: Mapping[str, Any] | None, workspace: Path
+) -> str:
+    """任务文件路径：先读 stdout 那行提示，再看回执字段，最后兜底读 workspace 的当前指针。"""
+    match = _DRAFT_TASK_RE.search(stdout or "")
+    if match:
+        return match.group(1).strip()
+    for key in ("task_file", "task_file_path", "taskFile"):
+        value = (document or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    pointer = workspace / "invoice-issue" / "tasks" / "current-task-path.json"
+    try:
+        payload = json.loads(pointer.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    value = payload.get("task_file_path") if isinstance(payload, Mapping) else None
+    return str(value or "").strip()
+
+
+def _invoice_type_of_cli(invoice_type: str) -> str:
+    return _INVOICE_TYPE_OF_CLI.get(invoice_type.strip(), "普通发票")
+
+
+def _tax_rate_text(value: Any) -> str:
+    """0.06 → "6%"；"0.06" → "6%"；"6%" 原样保留。税率空 → 返回空串（由调用方判参数不全）。"""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("%"):
+            return text
+        try:
+            value = float(text)
+        except ValueError:
+            return ""
+    try:
+        rate = float(value) * 100
+    except (TypeError, ValueError):
+        return ""
+    return f"{rate:.4f}".rstrip("0").rstrip(".") + "%"
+
+
+def _amount_text(cents: Any) -> str:
+    return f"{Decimal(int(cents or 0)) / 100:.2f}"
+
+
+def _draft_payload(request: DraftRequest) -> dict[str, Any]:
+    """槽位 → 柠檬云 ``issue-batch-invoice-info-check`` 的入参（字段名照 legacy）。"""
+    details: list[dict[str, Any]] = []
+    for item in request.items:
+        net = int(item.get("amount") or 0)
+        tax = int(item.get("tax_amount") or 0)
+        detail: dict[str, Any] = {
+            "projectName": str(item.get("name") or ""),
+            "taxInclusiveAmount": _amount_text(net + tax),
+            "taxRate": _tax_rate_text(item.get("tax_rate")),
+        }
+        quantity = item.get("qty")
+        if quantity not in (None, ""):
+            detail["quantity"] = str(quantity)
+        unit = item.get("unit")
+        if unit not in (None, ""):
+            detail["unit"] = str(unit)
+        details.append(detail)
+
+    purchaser: dict[str, Any] = {"isNaturePerson": False, "name": request.buyer_name}
+    if request.buyer_tax_no.strip():
+        purchaser["uscc"] = request.buyer_tax_no.strip()
+
+    return {
+        "uscc": request.seller_tax_no.strip(),
+        "invoices": [
+            {
+                "invoiceType": _invoice_type_of_cli(request.invoice_type),
+                "purchaserInfo": purchaser,
+                "details": details,
+            }
+        ],
+    }
+
+
 @dataclass(frozen=True)
 class LemonCliConfig:
     launcher: str
@@ -200,6 +353,233 @@ class LemonCli:
             "launcher_exists": launcher.exists(),
             "throttle_seconds": self.config.throttle_seconds,
         }
+
+    # --- 草稿（只出预览与任务文件，不开发票）--------------------------------
+
+    def draft(self, request: DraftRequest) -> DraftResult:
+        """生成预览与任务文件。
+
+        三类结果严格分开，避免"参数写错却一直重试"或"CLI 抖一下就让人改数据"：
+
+        - ``INVALID_ARGUMENT`` / ``BUYER_NOT_FOUND``：确定失败（``retryable=False``），
+          必须回去补槽位或换客户；
+        - ``RATE_LIMITED`` / ``CLI_FAILURE``：环境故障（``retryable=True``），原样重试即可；
+        - ``DRAFTED``：``task_file`` 已落盘，提交阶段必须复用它。
+        """
+        preflight = self._draft_preflight(request)
+        if preflight is not None:
+            return preflight
+
+        payload = _draft_payload(request)
+        input_path = Path(request.input_path)
+        try:
+            input_path.parent.mkdir(parents=True, exist_ok=True)
+            input_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            return DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-DIO",
+                message=f"草稿入参写盘失败：{type(exc).__name__}",
+                raw={"stage": "draft_prepare"},
+            )
+
+        args = [
+            "issue-batch-invoice-info-check",
+            "--input",
+            str(input_path),
+            "--pretty",
+            "--api-key",
+            self.config.api_key,
+        ]
+        self._throttle()
+        code, stdout, stderr = self._runner(self._command(args), self.config.timeout_seconds)
+        self._last_call = self._monotonic()
+
+        timed_out = code == EXIT_TIMEOUT or "命令超时" in (stderr or "")
+        document = _stdout_json(stdout)
+        task_file = _extract_task_file(stdout, document, Path(self.config.workspace_dir))
+        return self._classify_draft(
+            request=request,
+            code=code,
+            stdout=stdout,
+            stderr=stderr,
+            document=document,
+            task_file=task_file,
+            timed_out=timed_out,
+        )
+
+    def _draft_preflight(self, request: DraftRequest) -> DraftResult | None:
+        if not self.config.ready:
+            return DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-CONFIG",
+                message="柠檬云 CLI 配置不完整（launcher/runtime/workspace/cache/api_key）",
+                raw={"stage": "preflight", "reason": "config_incomplete"},
+            )
+        if not Path(self.config.launcher).exists():
+            return DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-LAUNCH",
+                message="柠檬云 launcher 不存在",
+                raw={"stage": "preflight", "reason": "launcher_missing"},
+            )
+        missing: list[str] = []
+        if not request.seller_tax_no.strip():
+            missing.append("seller_tax_no")
+        if not request.buyer_name.strip():
+            missing.append("buyer_name")
+        if not request.items:
+            missing.append("items")
+        if request.amount_with_tax <= 0:
+            missing.append("amount_with_tax")
+        if request.invoice_type == "数电专票" and not request.buyer_tax_no.strip():
+            missing.append("buyer_tax_no")
+        if missing:
+            return DraftResult(
+                outcome="INVALID_ARGUMENT",
+                retryable=False,
+                error_code="LM-DPARAM",
+                message="草稿参数不全：" + "、".join(missing),
+                raw={"stage": "preflight", "reason": "param_missing"},
+            )
+        return None
+
+    def _classify_draft(
+        self,
+        *,
+        request: DraftRequest,
+        code: int,
+        stdout: str,
+        stderr: str,
+        document: Mapping[str, Any] | None,
+        task_file: str,
+        timed_out: bool,
+    ) -> DraftResult:
+        check = (document or {}).get("check_result") or {}
+        if not isinstance(check, Mapping):
+            check = {}
+        errors = [str(item) for item in (check.get("validation_errors") or []) if str(item).strip()]
+        passed = bool(check.get("validation_passed"))
+        preview_md = str(check.get("invoice_preview_markdown") or "")
+        raw = redact(
+            {
+                "exit_code": code,
+                "timed_out": timed_out,
+                "task_status": (document or {}).get("task_status", ""),
+                "validation_passed": passed,
+                "validation_errors": errors[:5],
+                "stdout": (stdout or "")[:400],
+                "stderr": (stderr or "")[:400],
+            }
+        )
+        preview = {
+            "amount_with_tax": request.amount_with_tax,
+            "item_count": len(request.items),
+            "task_file": task_file,
+            "validation_passed": passed,
+            "validation_error_count": len(errors),
+            "preview_sha256": (
+                hashlib.sha256(preview_md.encode("utf-8")).hexdigest() if preview_md else ""
+            ),
+        }
+
+        # 1) 限流：没生成任务文件，等窗口后重试
+        if _rate_limited(stdout, stderr, json.dumps(document or {}, ensure_ascii=False)):
+            return DraftResult(
+                outcome="RATE_LIMITED",
+                retryable=True,
+                error_code="LM-42902",
+                message="柠檬云限流（42902）：本次未生成任务文件，等 60 秒后重试",
+                raw=raw,
+                preview_summary=preview,
+                exit_code=code,
+            )
+
+        # 2) 超时：无法确定是否已生成，但仍按可重试处理（草稿不触发票）
+        if timed_out:
+            return DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-TIMEOUT",
+                message=f"CLI 超时（{self.config.timeout_seconds}s），未拿到任务文件",
+                raw=raw,
+                preview_summary=preview,
+                exit_code=code,
+                timed_out=True,
+            )
+
+        # 3) 启动失败：压根没跑到 CLI
+        if code == EXIT_LAUNCH_FAILED:
+            return DraftResult(
+                outcome="CLI_FAILURE",
+                retryable=True,
+                error_code="LM-LAUNCH",
+                message="柠檬云 CLI 启动失败，本次未生成任务文件",
+                raw=raw,
+                preview_summary=preview,
+                exit_code=code,
+            )
+
+        # 4) 校验通过且拿到任务文件 = 草稿成功
+        if passed and task_file:
+            return DraftResult(
+                outcome="DRAFTED",
+                retryable=True,
+                draft_ref=task_file,
+                task_file=task_file,
+                validation_passed=True,
+                message="草稿已生成",
+                raw=raw,
+                preview_summary=preview,
+                exit_code=code,
+            )
+
+        # 5) 校验不通过：区分「购方查不到」与「参数不全」——两者都不该重试
+        if not passed and (errors or document is not None):
+            blob = " ".join([*errors, stdout or "", stderr or ""])
+            if any(marker in blob for marker in _BUYER_NOT_FOUND_MARKERS):
+                return DraftResult(
+                    outcome="BUYER_NOT_FOUND",
+                    retryable=False,
+                    error_code="LM-DBUYER",
+                    message="购方信息在柠檬云查不到：" + (errors[0] if errors else "请核对名称与税号"),
+                    validation_passed=False,
+                    validation_errors=tuple(errors[:5]),
+                    raw=raw,
+                    preview_summary=preview,
+                    exit_code=code,
+                )
+            return DraftResult(
+                outcome="INVALID_ARGUMENT",
+                retryable=False,
+                error_code="LM-DPARAM",
+                message="草稿校验未通过：" + (errors[0] if errors else "参数不完整或不合法"),
+                validation_passed=False,
+                validation_errors=tuple(errors[:5]),
+                raw=raw,
+                preview_summary=preview,
+                exit_code=code,
+            )
+
+        # 6) 校验通过但没有任务文件、或回执不可解析：当 CLI 故障（可重试）
+        return DraftResult(
+            outcome="CLI_FAILURE",
+            retryable=True,
+            error_code="LM-DTASK" if passed else "LM-DPARSE",
+            message=(
+                "校验通过但没拿到任务文件路径"
+                if passed
+                else "草稿回执无法解析（未拿到校验结论）"
+            ),
+            raw=raw,
+            preview_summary=preview,
+            exit_code=code,
+        )
 
     # --- 提交 ---------------------------------------------------------------
 

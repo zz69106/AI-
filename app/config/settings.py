@@ -53,8 +53,12 @@ class LemonSettings:
 
     ``allow_confirm`` 是「真提交开票」的总闸门，**默认 False**：
     缺省、写错类型、旧配置没这一段，都按关闭处理——宁可不做也不做错。
+
+    ``mode`` 决定草稿阶段走桩还是走真 CLI，**默认 stub**：
+    只有显式写 ``real``（且 CLI 配置完整）才会真的去柠檬云生成任务文件。
     """
 
+    mode: str = "stub"
     allow_confirm: bool = False
     launcher_path: str = ""
     runtime_dir: str = ""
@@ -142,6 +146,14 @@ def _lemon_settings(document: Mapping[str, Any], base_dir: Path) -> LemonSetting
             doc_ref="§3.4",
         )
 
+    mode = str(raw.get("mode") or "stub").strip().lower()
+    if mode not in ("stub", "real"):
+        raise AppError(
+            "CFG-5002",
+            f"lemon.mode 只能是 stub / real（当前 {mode!r}）；不猜、不模糊匹配",
+            doc_ref="§3.4",
+        )
+
     def _dir(name: str) -> str:
         value = raw.get(name)
         if not value:
@@ -150,6 +162,7 @@ def _lemon_settings(document: Mapping[str, Any], base_dir: Path) -> LemonSetting
         return str(candidate if candidate.is_absolute() else (base_dir / candidate).resolve())
 
     return LemonSettings(
+        mode=mode,
         allow_confirm=allow,
         launcher_path=str(raw.get("launcher_path") or ""),
         runtime_dir=_dir("runtime_dir"),

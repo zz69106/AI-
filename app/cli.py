@@ -79,6 +79,7 @@ def cmd_check_config(args: argparse.Namespace) -> int:
             "runtime_db": str(loaded.settings.runtime_db_path),
             "archive": str(loaded.settings.archive_path),
             "confirmers": list(loaded.settings.authorized_confirmer_ids),
+            "lemon_mode": loaded.settings.lemon.mode,
             "allow_confirm": loaded.settings.lemon.allow_confirm,
         }
     )
@@ -182,6 +183,14 @@ def cmd_demo(args: argparse.Namespace) -> int:
             task, reply = app.pipeline.request_confirm(task_id)
             print(f"[待确认] 状态={task['state']}")
             print(f"[回复] {reply.text}")
+
+            if args.confirm:
+                # 群内确认路由：第一句只上膛，第二句才提交（默认 allow_confirm=false → 会被闸门拦住）
+                for index in (1, 2):
+                    confirm_frame = dict(frame, msgid=f"msg-demo-confirm-{index}", text="确认开票")
+                    print(f"[确认{index}] 群里发送「确认开票」")
+                    app.gateway.ingest(confirm_frame)
+                print(f"[确认后状态] {app.pipeline.state_of(task_id)}")
         except AppError as exc:
             # 例如重复执行 demo：同主体同额命中 5 分钟防重复锁（INV-3001），这是预期行为
             print(f"[拦截] {exc.code}：{exc.message}")
@@ -237,6 +246,24 @@ def cmd_show_task(args: argparse.Namespace) -> int:
             transitions = app.tasks.transitions(tx, args.task_id)
             audits = app.ledger.audit_trail(tx, args.task_id)
         _print_json({"task": task, "transitions": transitions, "audit": audits})
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_draft(args: argparse.Namespace) -> int:
+    """生成草稿（预览 + 柠檬云任务文件）。mode=stub 时走桩，不碰柠檬云。"""
+    app = _open_app(args)
+    try:
+        task = app.pipeline.draft(args.task_id)
+        print(f"[草稿] 状态={task['state']}｜draft_ref={task.get('draft_ref') or '—'}")
+        result = task.get("draft_result") or {}
+        print(
+            f"[草稿摘要] outcome={result.get('outcome')}｜校验通过={result.get('validation_passed')}"
+            f"｜任务文件={result.get('task_file') or '（桩模式无任务文件）'}"
+        )
+        if result.get("validation_errors"):
+            print(f"[校验问题] {'；'.join(str(item) for item in result['validation_errors'][:5])}")
         return 0
     finally:
         app.close()
@@ -326,6 +353,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-file")
     p.add_argument("--message", default=DEMO_MESSAGE)
     p.add_argument("--org", default=DEMO_ORGS[0][0])
+    p.add_argument(
+        "--confirm",
+        action="store_true",
+        help="走一遍群内确认路由（第一句上膛、第二句提交；allow_confirm=false 时会被闸门拦住）",
+    )
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("show-task", help="查看任务、迁移与审计")
@@ -333,6 +365,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-file")
     p.add_argument("--task-id", required=True)
     p.set_defaults(func=cmd_show_task)
+
+    p = sub.add_parser("draft", help="生成草稿（预览 + 柠檬云任务文件；stub 模式不碰柠檬云）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", required=True)
+    p.set_defaults(func=cmd_draft)
 
     p = sub.add_parser("confirm", help="真提交开票（需 lemon.allow_confirm=true，且人工给出口令）")
     p.add_argument("--config", required=True)

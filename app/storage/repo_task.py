@@ -87,6 +87,7 @@ _JSON_FIELDS = (
     "suspend",
     "reconcile",
     "quote_result",
+    "draft_result",
     "submit_result",
     "tool_calls",
     "lifecycle",
@@ -293,6 +294,24 @@ class TaskRepo:
             (lock_key,),
         ).fetchone()
         return None if row is None else dict(row)
+
+    def awaiting_confirm(
+        self, tx: sqlite3.Connection, *, chat_id: str, initiator_user_id: str
+    ) -> list[dict[str, Any]]:
+        """本群内、由该发起人发起、正等确认的任务（最近的排前面）。
+
+        群内确认只认发起人，所以查询条件里就带上 ``initiator_user_id``——
+        别人的任务根本不会出现在结果里，避免"先查出来再判权"的漏判。
+        """
+        rows = tx.execute(
+            """
+            SELECT * FROM invoice_task
+             WHERE chat_id = ? AND initiator_user_id = ? AND state = 'AWAIT_CONFIRM'
+             ORDER BY updated_at DESC
+            """,
+            (chat_id, initiator_user_id),
+        ).fetchall()
+        return [self.from_row(row) for row in rows]
 
     def list_states(self, tx: sqlite3.Connection, task_ids: Iterable[str]) -> dict[str, str]:
         ids = list(task_ids)

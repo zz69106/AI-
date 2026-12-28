@@ -12,7 +12,13 @@ import hashlib
 import json
 from typing import Any, Mapping
 
-from app.orchestrator.ports import ConfirmRequest, ConfirmResult, QuoteResult
+from app.orchestrator.ports import (
+    ConfirmRequest,
+    ConfirmResult,
+    DraftRequest,
+    DraftResult,
+    QuoteResult,
+)
 
 
 class LemonStub:
@@ -32,9 +38,38 @@ class LemonStub:
             },
         )
 
-    def draft(self, request: Mapping[str, Any]) -> str:
-        seed = json.dumps(request, ensure_ascii=False, sort_keys=True, default=str)
-        return "STUB-D-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    def draft(self, request: DraftRequest) -> DraftResult:
+        """桩草稿：不调 CLI、不落任何文件，只回一个可辨识的 ``STUB-D-…`` 引用。
+
+        刻意**不**填 ``task_file``：于是 confirm 仍会在 ``CONFIRM_NO_TASK_FILE`` 处拒绝，
+        桩模式的行为与接线真实 draft 之前完全一致。
+        """
+        seed = json.dumps(
+            {
+                "task_id": request.task_id,
+                "org_id": request.org_id,
+                "buyer_tax_no": request.buyer_tax_no,
+                "invoice_type": request.invoice_type,
+                "items": list(request.items),
+                "amount_with_tax": request.amount_with_tax,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        return DraftResult(
+            outcome="DRAFTED",
+            retryable=True,
+            draft_ref=f"STUB-D-{digest}",
+            message="桩草稿：未调用柠檬云，未生成任务文件",
+            validation_passed=True,
+            preview_summary={
+                "provider": "stub",
+                "amount_with_tax": request.amount_with_tax,
+                "task_file": "",
+            },
+        )
 
     def confirm(self, request: ConfirmRequest) -> ConfirmResult:
         """桩不做真提交：明确返回「未提交」的确定失败，绝不伪造发票号。"""

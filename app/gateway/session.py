@@ -22,6 +22,7 @@ from contracts.validator import ContractValidationError, validate
 from app.clock import Clock, iso, parse_iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
+from app.gateway.confirm_route import ConfirmRouter
 from app.gateway.reply import Reply, ReplySink
 from app.orchestrator.pipeline import InvoicePipeline
 from app.storage.db import Database
@@ -97,6 +98,7 @@ class SessionGateway:
         settings: Any,
         clock: Clock,
         sink: ReplySink,
+        confirms: ConfirmRouter | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
@@ -105,6 +107,9 @@ class SessionGateway:
         self.settings = settings
         self.clock = clock
         self.sink = sink
+        self.confirms = confirms or ConfirmRouter(
+            db=db, tasks=pipeline.tasks, pipeline=pipeline, ledger=ledger, clock=clock
+        )
 
     def ingest(self, frame: Mapping[str, Any]) -> IngestResult:
         now = iso(self.clock.now())
@@ -117,7 +122,11 @@ class SessionGateway:
             self.sink.send(reply)
             return IngestResult(accepted=False, reply=reply, error_code=rejection.code)
 
-        lane = classify_lane(event.get("text") or "")
+        text = event.get("text") or ""
+        is_confirm = self.confirms.matches(text)
+        # 确认口令本身属于事务车道（会触发不可逆动作），但不是新的开票请求：
+        # 必须先于车道关键词判定，否则「确认开票」会被当成缺槽位的开票指令。
+        lane = "transaction" if is_confirm else classify_lane(text)
         stored_text = event["text"] if lane == "transaction" else None
         with self.db.transaction() as tx:
             inserted = self.ledger.record(
@@ -127,12 +136,15 @@ class SessionGateway:
                 decision="accepted",
                 decision_code=None,
                 text=stored_text,
-                text_sha256=hashlib.sha256((event.get("text") or "").encode("utf-8")).hexdigest(),
+                text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 task_id=None,
                 now=now,
             )
         if not inserted:
             return IngestResult(accepted=False, duplicate=True, lane=lane)
+
+        if is_confirm:
+            return self._route_confirm(event, lane=lane)
 
         if lane == "chat":
             reply = Reply(text="（骨架）对话车道：不建任务、不加锁；真实答疑由 M2 接模型后实现。")
@@ -168,6 +180,22 @@ class SessionGateway:
         )
 
     # --- 内部 ---------------------------------------------------------------
+
+    def _route_confirm(self, event: Mapping[str, Any], *, lane: str) -> IngestResult:
+        """群内确认口令 → 确认路由；无论成功失败都必须回一条人话。"""
+        routed = self.confirms.route(event)
+        if routed.task_id:
+            with self.db.transaction() as tx:
+                self.ledger.attach_task(tx, event["event_id"], routed.task_id, lane=lane)
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(routed.reply)
+        return IngestResult(
+            accepted=True,
+            lane=lane,
+            task_id=routed.task_id,
+            reply=routed.reply,
+            error_code=routed.error_code,
+        )
 
     def _guard(self, event: Mapping[str, Any]) -> AppError | None:
         try:
