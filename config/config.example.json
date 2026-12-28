@@ -35,6 +35,17 @@
     "confirm_mode": "always",
     "authorized_confirmer_ids": ["zhangsan", "lisi"]
   },
+  "lemon": {
+    "allow_confirm": false,
+    "launcher_path": "",
+    "runtime_dir": "../var/lemon/runtime",
+    "workspace_dir": "../var/lemon/workspace",
+    "cache_dir": "../var/lemon/cache",
+    "target_version": "0.1.10",
+    "api_key_ref": "lemon.api_key",
+    "timeout_seconds": 420,
+    "throttle_seconds": 3.0
+  },
   "storage": {
     "mode": "K1",
     "local_runtime": {

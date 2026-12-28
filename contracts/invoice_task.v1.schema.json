@@ -306,6 +306,14 @@
     "remote_request_id": {
       "type": "string"
     },
+    "submitted_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "提交动作开始时间（进入 SUBMITTING 的同一事务写入）。注意：有它不代表已提交成功，结论只看 state 与 submit_result.outcome。"
+    },
+    "submit_result": {
+      "type": "object",
+      "description": "最近一次提交的脱敏回执摘要 {outcome, submitted, attempt, started_at, finished_at, exit_code, timed_out, error_code, message, artifacts, provider_raw}；submitted=true 表示可能已到达税局，禁止自动重试。"
+    },
     "invoice_no": {
       "type": "string"
     },

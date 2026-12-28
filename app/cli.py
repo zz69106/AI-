@@ -43,6 +43,10 @@ def cmd_init_dev_config(args: argparse.Namespace) -> int:
     # 开发态：路径相对配置文件目录，避免写到仓库根目录
     document["storage"]["local_runtime"]["path"] = "runtime.db"
     document["storage"]["local_archive"]["path"] = "archive"
+    # 开发态把 lemon 的运行目录也收进本目录，避免往仓库外写文件
+    document["lemon"]["runtime_dir"] = "lemon/runtime"
+    document["lemon"]["workspace_dir"] = "lemon/workspace"
+    document["lemon"]["cache_dir"] = "lemon/cache"
 
     config_path = directory / "dev.config.json"
     config_path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -75,6 +79,7 @@ def cmd_check_config(args: argparse.Namespace) -> int:
             "runtime_db": str(loaded.settings.runtime_db_path),
             "archive": str(loaded.settings.archive_path),
             "confirmers": list(loaded.settings.authorized_confirmer_ids),
+            "allow_confirm": loaded.settings.lemon.allow_confirm,
         }
     )
     return 0
@@ -237,6 +242,58 @@ def cmd_show_task(args: argparse.Namespace) -> int:
         app.close()
 
 
+def cmd_confirm(args: argparse.Namespace) -> int:
+    """真提交开票（唯一不可逆动作）。三道闸门在 pipeline.confirm_invoice 内。"""
+    app = _open_app(args)
+    try:
+        task, reply = app.pipeline.confirm_invoice(
+            args.task_id,
+            confirmer=args.confirmer,
+            confirmation=args.confirm_token,
+            retry=args.retry,
+        )
+        print(f"[提交结果] 状态={task['state']}｜尝试={task.get('attempt')}")
+        print(f"[发票] 号={task.get('invoice_no') or '—'}｜日期={task.get('invoice_date') or '—'}")
+        print(f"[存档] pdf={task.get('pdf_path') or '—'}｜ofd={task.get('ofd_path') or '—'}")
+        print(f"[回复] {reply.text}")
+        _print_json({"submitted_at": task.get("submitted_at"), "submit_result": task.get("submit_result")})
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_mark_unknown(args: argparse.Namespace) -> int:
+    """把提交中卡死的任务手工转入 UNKNOWN（不自动重试）。"""
+    app = _open_app(args)
+    try:
+        task = app.pipeline.mark_unknown(args.task_id, by=args.by, reason=args.reason)
+        print(f"[状态] {task['state']}（已转入待人工核对，禁止再次提交）")
+        return 0
+    finally:
+        app.close()
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    """UNKNOWN 人工对账落定（不允许自动重试；必须给证据）。"""
+    app = _open_app(args)
+    try:
+        task = app.pipeline.resolve_unknown(
+            args.task_id,
+            conclusion=args.conclusion,
+            by=args.by,
+            evidence=args.evidence,
+            invoice_no=args.invoice_no or "",
+            invoice_date=args.invoice_date or "",
+            pdf_path=args.pdf_path or "",
+            ofd_path=args.ofd_path or "",
+        )
+        print(f"[对账] 状态={task['state']}｜结论={args.conclusion}｜证据={args.evidence}")
+        print(f"[发票] 号={task.get('invoice_no') or '—'}｜日期={task.get('invoice_date') or '—'}")
+        return 0
+    finally:
+        app.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="app", description="AI 自动开票系统 · 骨架 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -276,6 +333,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-file")
     p.add_argument("--task-id", required=True)
     p.set_defaults(func=cmd_show_task)
+
+    p = sub.add_parser("confirm", help="真提交开票（需 lemon.allow_confirm=true，且人工给出口令）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--confirmer", required=True, help="授权确认人 user_id（必须在 invoice.authorized_confirmer_ids）")
+    p.add_argument("--confirm-token", required=True, help="明确确认口令：确认开票")
+    p.add_argument("--retry", action="store_true", help="仅对 FAILED_RETRYABLE / WAIT_AUTH 的人工重试")
+    p.set_defaults(func=cmd_confirm)
+
+    p = sub.add_parser("mark-unknown", help="提交中卡死 → 手工转 UNKNOWN（之后再 reconcile）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--by", required=True, help="操作人 user_id")
+    p.add_argument("--reason", required=True, help="卡死原因（进程崩溃 / 断电 / CLI 无回执）")
+    p.set_defaults(func=cmd_mark_unknown)
+
+    p = sub.add_parser("reconcile", help="UNKNOWN 人工对账落定（必须给证据，禁止自动重试）")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key-file")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--by", required=True, help="对账人 user_id")
+    p.add_argument("--evidence", required=True, help="证据引用：税局查询截图号 / CLI 回执编号")
+    p.add_argument("--conclusion", required=True, choices=["SUCCEEDED", "FAILED_FINAL"])
+    p.add_argument("--invoice-no")
+    p.add_argument("--invoice-date")
+    p.add_argument("--pdf-path")
+    p.add_argument("--ofd-path")
+    p.set_defaults(func=cmd_reconcile)
 
     return parser
 

@@ -48,6 +48,37 @@ def _path(document: Mapping[str, Any], key: str, base_dir: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class LemonSettings:
+    """柠檬云 CLI 配置（``config/1`` 的 ``lemon`` 段）。
+
+    ``allow_confirm`` 是「真提交开票」的总闸门，**默认 False**：
+    缺省、写错类型、旧配置没这一段，都按关闭处理——宁可不做也不做错。
+    """
+
+    allow_confirm: bool = False
+    launcher_path: str = ""
+    runtime_dir: str = ""
+    workspace_dir: str = ""
+    cache_dir: str = ""
+    target_version: str = ""
+    api_key_ref: str = ""
+    timeout_seconds: int = 420
+    throttle_seconds: float = 3.0
+
+    @property
+    def cli_ready(self) -> bool:
+        return all(
+            (
+                self.launcher_path.strip(),
+                self.runtime_dir.strip(),
+                self.workspace_dir.strip(),
+                self.cache_dir.strip(),
+                self.api_key_ref.strip(),
+            )
+        )
+
+
+@dataclass(frozen=True)
 class Settings:
     """运行时只读视图（与契约字段一一对应，不做业务推导）。"""
 
@@ -64,6 +95,7 @@ class Settings:
     disk_warn_pct: int
     backup_freeze_after_days: int
     telemetry_enabled: bool
+    lemon: LemonSettings
     document: Mapping[str, Any]
 
     @classmethod
@@ -91,5 +123,40 @@ class Settings:
             disk_warn_pct=disk_warn,
             backup_freeze_after_days=int(_optional(document, "storage.backup.freeze_after_days", 14)),
             telemetry_enabled=bool(_optional(document, "ops.telemetry.enabled", False)),
+            lemon=_lemon_settings(document, base_dir),
             document=MappingProxyType(dict(document)),
         )
+
+
+def _lemon_settings(document: Mapping[str, Any], base_dir: Path) -> LemonSettings:
+    """``lemon`` 段缺省即「真开票关闭」；只在这里做一次类型校验，避免闸门被字符串绕过。"""
+    raw = _optional(document, "lemon", {}) or {}
+    if not isinstance(raw, Mapping):
+        raise AppError("CFG-5002", "配置项 lemon 必须是对象", doc_ref="§3.4")
+
+    allow = raw.get("allow_confirm", False)
+    if not isinstance(allow, bool):
+        raise AppError(
+            "CFG-5002",
+            f"lemon.allow_confirm 必须为布尔值（当前 {allow!r}）；真开票闸门不接受字符串",
+            doc_ref="§3.4",
+        )
+
+    def _dir(name: str) -> str:
+        value = raw.get(name)
+        if not value:
+            return ""
+        candidate = Path(str(value))
+        return str(candidate if candidate.is_absolute() else (base_dir / candidate).resolve())
+
+    return LemonSettings(
+        allow_confirm=allow,
+        launcher_path=str(raw.get("launcher_path") or ""),
+        runtime_dir=_dir("runtime_dir"),
+        workspace_dir=_dir("workspace_dir"),
+        cache_dir=_dir("cache_dir"),
+        target_version=str(raw.get("target_version") or ""),
+        api_key_ref=str(raw.get("api_key_ref") or ""),
+        timeout_seconds=int(raw.get("timeout_seconds") or 420),
+        throttle_seconds=float(raw.get("throttle_seconds") or 3.0),
+    )

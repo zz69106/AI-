@@ -12,7 +12,7 @@ import hashlib
 import json
 from typing import Any, Mapping
 
-from app.orchestrator.ports import QuoteResult
+from app.orchestrator.ports import ConfirmRequest, ConfirmResult, QuoteResult
 
 
 class LemonStub:
@@ -35,3 +35,13 @@ class LemonStub:
     def draft(self, request: Mapping[str, Any]) -> str:
         seed = json.dumps(request, ensure_ascii=False, sort_keys=True, default=str)
         return "STUB-D-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+
+    def confirm(self, request: ConfirmRequest) -> ConfirmResult:
+        """桩不做真提交：明确返回「未提交」的确定失败，绝不伪造发票号。"""
+        return ConfirmResult(
+            outcome="FAILED_RETRYABLE",
+            submitted=False,
+            error_code="LM-STUB",
+            message="当前是桩适配器，未调用柠檬云；真开票需配置 lemon CLI",
+            raw={"provider": "stub", "task_id": request.task_id},
+        )

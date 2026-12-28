@@ -14,15 +14,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.adapters.lemon_cli import LemonCli, LemonCliConfig
 from app.adapters.lemon_stub import LemonStub
 from app.clock import Clock, SystemClock
 from app.config.loader import LoadedConfig, load_config
 from app.config.secrets import SecretProvider, resolve_provider
 from app.domain.state_machine import StateMachine
+from app.errors import AppError
 from app.gateway.reply import ConsoleReplySink, ReplySink
 from app.gateway.session import SessionGateway
 from app.ops.health import HealthReport, startup_check
 from app.orchestrator.pipeline import InvoicePipeline
+from app.orchestrator.ports import AuthPort, ConfirmPort
 from app.storage.db import Database
 from app.storage.migrate import apply_migrations
 from app.storage.repo_health import HealthRepo
@@ -56,6 +59,48 @@ class App:
         self.db.close()
 
 
+def build_confirm_port(settings, provider: SecretProvider | None) -> ConfirmPort:
+    """按配置选提交适配器。
+
+    ``allow_confirm=false``（默认）→ 桩，且永远走不到提交；
+    ``allow_confirm=true`` 但 CLI 配置/凭据不全 → **拒绝启动**，不允许悄悄退回桩。
+    """
+    lemon = settings.lemon
+    if not lemon.allow_confirm:
+        return LemonStub()
+    if not lemon.cli_ready:
+        raise AppError(
+            "CFG-5002",
+            "lemon.allow_confirm=true 但 lemon CLI 配置不完整："
+            "需要 launcher_path / runtime_dir / workspace_dir / cache_dir / api_key_ref",
+            doc_ref="§3.4",
+        )
+    if not Path(lemon.launcher_path).is_file():
+        raise AppError(
+            "CFG-5002",
+            "lemon.allow_confirm=true 但 launcher_path 指向的文件不存在；拒绝启动（不允许带病真开票）",
+            doc_ref="§3.4",
+        )
+    if provider is None:
+        raise AppError(
+            "CFG-5001",
+            "lemon.allow_confirm=true 但当前没有可用的凭据通道（DPAPI / 环境变量），拒绝启动",
+            doc_ref="§3.4",
+        )
+    return LemonCli(
+        LemonCliConfig(
+            launcher=lemon.launcher_path,
+            runtime_dir=lemon.runtime_dir,
+            workspace_dir=lemon.workspace_dir,
+            cache_dir=lemon.cache_dir,
+            target_version=lemon.target_version or "0.1.10",
+            api_key=provider.get(lemon.api_key_ref),
+            timeout_seconds=lemon.timeout_seconds,
+            throttle_seconds=lemon.throttle_seconds,
+        )
+    )
+
+
 def boot(
     config_path: str | Path,
     *,
@@ -63,6 +108,9 @@ def boot(
     allow_env_secrets: bool = False,
     clock: Clock | None = None,
     sink: ReplySink | None = None,
+    lemon: Any | None = None,
+    submit: ConfirmPort | None = None,
+    auth: AuthPort | None = None,
 ) -> App:
     active_clock = clock or SystemClock()
     provider = resolve_provider(allow_env=allow_env_secrets)
@@ -81,6 +129,7 @@ def boot(
     ledger = LedgerRepo()
     orgs = OrgRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
+    lemon_port = lemon if lemon is not None else LemonStub()
     pipeline = InvoicePipeline(
         db=db,
         state_machine=state_machine,
@@ -89,9 +138,11 @@ def boot(
         orgs=orgs,
         ledger=ledger,
         health=health,
-        lemon=LemonStub(),
+        lemon=lemon_port,
         settings=settings,
         clock=active_clock,
+        submit=submit if submit is not None else build_confirm_port(settings, provider),
+        auth=auth,
     )
     gateway = SessionGateway(
         db=db,
