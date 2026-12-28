@@ -20,6 +20,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S7 群 / 单聊 → 开票主体匹配库：[docs/S7-群与单聊主体绑定.md](docs/S7-群与单聊主体绑定.md)
 - S8 单聊入口放开（T-6 通过后）：[docs/S8-单聊入口.md](docs/S8-单聊入口.md)
 - S9 会话识别与别名（回调没有群名，本机起别名）：[docs/S9-会话识别与别名.md](docs/S9-会话识别与别名.md)
+- S10 一键部署方案（安装包 / 启动器 / 配置向导 / 卸载 / 升级回滚）：[docs/S10-一键部署方案.md](docs/S10-一键部署方案.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
