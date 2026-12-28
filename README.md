@@ -67,10 +67,19 @@ python scripts/deploy/build_bundle.py --version 1.0.0 \
 bin\doctor.cmd            # 等价：python -m app.deploy.doctor --root ... --data-dir ...
 ```
 
-客户侧只有三步：解压 zip → 双击 `setup.cmd` → 运行 `bin\setup-config.cmd` 填配置。
+客户侧只有三步：解压 zip → 双击 `setup.cmd` → 双击桌面「配置向导」填配置，
+然后双击「AI 自动开票系统」启动（单实例、自动迁移、拉起长连接与看板、崩溃退避重启）。
 安装目录 `%LOCALAPPDATA%\AIInvoice`（仅当前用户、免管理员），数据在 `data\`，
 升级与卸载都不删。凭据走 `DpapiSecretProvider`（Windows DPAPI；
 非 Windows 降级本机密钥 + AES-256-GCM），库里只存密文。
+
+开发/排障可单独跑：
+
+```bash
+python -m app.deploy.wizard --root <安装根> --answers answers.json --force   # 无人值守配置
+python -m app.deploy.launcher --root <安装根> --no-open-browser               # 只起进程
+python -m app.deploy.doctor --root <安装根> --json                            # 自检（JSON 给诊断包）
+```
 
 方案与验收清单：[docs/S10-一键部署方案.md](docs/S10-一键部署方案.md)
 

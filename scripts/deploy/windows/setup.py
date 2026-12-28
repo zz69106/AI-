@@ -3,14 +3,16 @@
 为什么是脚本而不是 exe：安装器要做的事全是"复制 + 解包 + 校验 + 写指针"，
 不需要编译；脚本能直接在交付流水线里被单测覆盖，出错时也有源码可查。
 
-六个步骤（失败会停在那一步，并说清"发生了什么 / 怎么办"）：
+八个步骤（失败会停在那一步，并说清"发生了什么 / 怎么办"）：
 
 1. 体检：Windows / 64 位 / 磁盘余量 / 是否已有安装
 2. 校验安装包：按 ``manifest.json`` 逐个比对 sha256，坏包当场拒绝
 3. 建目录：``versions\\<版本>``、``data`` 子目录、``bin``
 4. 展开 Python 运行时并改写 ``python3xx._pth``（让嵌入式解释器能找到 site-packages 与源码）
 5. 离线装依赖：直接把 wheel 解包进 ``site-packages``（不联网、不调用 pip、不需要编译器）
-6. 写 ``current.txt`` / ``install-state.json``，跑自检 ``app.deploy.doctor``
+6. 展开程序文件，写 ``bin\\launch.cmd`` / ``setup-config.cmd`` / ``doctor.cmd`` 与 ``current.txt``
+7. 创建桌面与开始菜单快捷方式（非 Windows 跳过，失败只告警不阻断）
+8. 自检 ``app.deploy.doctor``
 
 幂等：重复运行同一个安装包 = 修复。依赖指纹没变就跳过；**data 目录里的配置、凭据、
 运行库、存档、日志一律不覆盖**。
@@ -34,7 +36,7 @@ SETUP_VERSION = "1"
 MANIFEST_SCHEMA = "AIInvoice/install-manifest/1"
 MANIFEST_NAME = "manifest.json"
 MIN_FREE_BYTES = 500 * 1024 * 1024
-TOTAL_STEPS = 6
+TOTAL_STEPS = 8
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -389,23 +391,167 @@ def write_current(root: Path, version: str) -> None:
     (root / "current.txt").write_text(version + "\n", encoding="utf-8")
 
 
-DOCTOR_CMD = r"""@echo off
+CMD_HEADER = r"""@echo off
 chcp 65001 >nul
 setlocal
 set "ROOT=%~dp0.."
 set /p VER=<"%ROOT%\current.txt"
+set "AIINVOICE_HOME=%ROOT%"
 set "INVOICE_SECRET_STORE=%ROOT%\data\secrets\secrets.json"
-"%ROOT%\versions\%VER%\python\python.exe" -m app.deploy.doctor --root "%ROOT%" %*
+"""
+
+DOCTOR_CMD = CMD_HEADER + r""""%ROOT%\versions\%VER%\python\python.exe" -m app.deploy.doctor --root "%ROOT%" %*
 echo.
 pause
 """
 
+LAUNCH_CMD = CMD_HEADER + r""""%ROOT%\versions\%VER%\python\python.exe" -m app.deploy.launcher --root "%ROOT%" %*
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+  echo.
+  echo 系统没有正常启动（错误码 %RC%），上面的提示写了原因；日志在 %ROOT%\data\logs
+  pause
+)
+exit /b %RC%
+"""
 
-def write_bin_scripts(layout: dict[str, Path]) -> Path:
+SETUP_CONFIG_CMD = CMD_HEADER + r""""%ROOT%\versions\%VER%\python\python.exe" -m app.deploy.wizard --root "%ROOT%" %*
+echo.
+pause
+"""
+
+MAKE_SHORTCUT_PS = r"""param(
+  [Parameter(Mandatory=$true)][string]$Target,
+  [Parameter(Mandatory=$true)][string]$Name,
+  [Parameter(Mandatory=$true)][string]$WorkDir,
+  [string]$Desc = '',
+  [ValidateSet('desktop','startmenu')][string]$Scope = 'desktop',
+  [string]$Folder = ''
+)
+$ErrorActionPreference = 'Stop'
+if ($Scope -eq 'desktop') {
+  $dir = [Environment]::GetFolderPath('Desktop')
+} else {
+  $dir = Join-Path ([Environment]::GetFolderPath('Programs')) $Folder
+}
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$dest = Join-Path $dir ($Name + '.lnk')
+$shell = New-Object -ComObject WScript.Shell
+$shortcut = $shell.CreateShortcut($dest)
+$shortcut.TargetPath = $Target
+$shortcut.WorkingDirectory = $WorkDir
+$shortcut.Description = $Desc
+$shortcut.WindowStyle = 7
+$shortcut.Save()
+Write-Output $dest
+"""
+
+
+def write_bin_scripts(layout: dict[str, Path]) -> list[Path]:
     """bin 目录只放"指向当前版本"的小入口，升级换版本时不用重建快捷方式。"""
-    target = layout["bin_dir"] / "doctor.cmd"
-    target.write_text(DOCTOR_CMD.replace("\n", "\r\n"), encoding="utf-8", newline="")
-    return target
+    written: list[Path] = []
+    for name, content in (
+        ("doctor.cmd", DOCTOR_CMD),
+        ("launch.cmd", LAUNCH_CMD),
+        ("setup-config.cmd", SETUP_CONFIG_CMD),
+    ):
+        target = layout["bin_dir"] / name
+        target.write_text(content.replace("\n", "\r\n"), encoding="utf-8", newline="")
+        written.append(target)
+    (layout["bin_dir"] / "_make_shortcut.ps1").write_text(
+        MAKE_SHORTCUT_PS.replace("\n", "\r\n"), encoding="utf-8", newline=""
+    )
+    return written
+
+
+def powershell_exe() -> Path:
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    return Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
+def make_shortcut(
+    *,
+    bin_dir: Path,
+    work_dir: Path,
+    target: Path,
+    name: str,
+    description: str,
+    scope: str,
+    folder: str = "",
+) -> None:
+    command = [
+        str(powershell_exe()),
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(bin_dir / "_make_shortcut.ps1"),
+        "-Target",
+        str(target),
+        "-Name",
+        name,
+        "-WorkDir",
+        str(work_dir),
+        "-Desc",
+        description,
+        "-Scope",
+        scope,
+    ]
+    if folder:
+        command += ["-Folder", folder]
+    result = subprocess.run(
+        command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if result.returncode != 0:
+        raise OSError((result.stderr or result.stdout or "").strip() or "powershell 返回非零")
+
+
+def create_shortcuts(layout: dict[str, Path], reporter: Reporter) -> None:
+    """桌面 + 开始菜单快捷方式；非 Windows 一律跳过（联调/单测）。"""
+    if os.name != "nt":
+        reporter.warn("非 Windows 环境：跳过快捷方式创建（真机安装时会创建）")
+        return
+    bin_dir = layout["bin_dir"]
+    work_dir = layout["root"]
+    launch = bin_dir / "launch.cmd"
+    common = {"bin_dir": bin_dir, "work_dir": work_dir}
+    try:
+        make_shortcut(
+            **common,
+            target=launch,
+            name="AI 自动开票系统",
+            description="AI 自动开票系统（关掉窗口即停止）",
+            scope="desktop",
+        )
+        make_shortcut(
+            **common,
+            target=launch,
+            name="启动",
+            description="AI 自动开票系统",
+            scope="startmenu",
+            folder="AI 自动开票系统",
+        )
+        make_shortcut(
+            **common,
+            target=bin_dir / "setup-config.cmd",
+            name="配置向导",
+            description="填写企业 ID、机器人 Secret、模型 Key、柠檬云 Key",
+            scope="startmenu",
+            folder="AI 自动开票系统",
+        )
+        make_shortcut(
+            **common,
+            target=bin_dir / "doctor.cmd",
+            name="自检",
+            description="检查安装、配置、库与端口",
+            scope="startmenu",
+            folder="AI 自动开票系统",
+        )
+        reporter.ok("快捷方式已创建：桌面 +「开始菜单 → AI 自动开票系统」")
+    except OSError as exc:
+        reporter.warn(f"快捷方式没建成：{exc}")
+        reporter.warn(r"不影响使用：右键 bin\launch.cmd → 发送到 → 桌面快捷方式")
 
 
 def write_state(root: Path, data: Path, version: str) -> None:
@@ -494,6 +640,7 @@ def install(
     force: bool = False,
     skip_doctor: bool = False,
     require_config: bool = False,
+    shortcuts: bool = True,
 ) -> int:
     reporter = Reporter(root / "install.log")
     try:
@@ -535,13 +682,21 @@ def install(
         reporter.step(5, "安装依赖")
         install_wheels(payload / "wheels", layout["site_packages"], reporter)
 
-        reporter.step(6, "展开程序文件并收尾")
+        reporter.step(6, "展开程序文件")
         install_src(payload, layout, reporter)
-        write_bin_scripts(layout)
+        entries = write_bin_scripts(layout)
         write_current(root, version)
         write_state(root, data, version)
+        reporter.ok(f"启动入口已就位：{', '.join(item.name for item in entries)}")
         reporter.ok(f"当前版本指针已指向 {version}")
 
+        reporter.step(7, "创建快捷方式")
+        if shortcuts:
+            create_shortcuts(layout, reporter)
+        else:
+            reporter.warn("已按参数跳过快捷方式（--no-shortcuts）")
+
+        reporter.step(8, "自检")
         if skip_doctor:
             reporter.warn("已跳过自检（--skip-doctor）")
             return EXIT_OK
@@ -556,11 +711,11 @@ def install(
         reporter.line("安装完成。接下来：")
         config_path = data / "config" / "config.json"
         if not config_path.is_file():
-            reporter.line("  1) 运行 bin\\setup-config.cmd 完成首次配置（企业 ID、机器人 Secret、")
-            reporter.line("     模型 Key、柠檬云 Key、开票主体确认人）")
-            reporter.line("  2) 双击桌面快捷方式启动（配置向导完成后会出现）")
+            reporter.line("  1) 双击桌面「配置向导」（或 bin\\setup-config.cmd）填：")
+            reporter.line("     企业 ID、机器人 Bot ID/Secret、模型 Key、柠檬云 Key、开票确认人")
+            reporter.line("  2) 双击桌面「AI 自动开票系统」启动")
         else:
-            reporter.line("  1) 双击桌面快捷方式启动")
+            reporter.line("  1) 双击桌面「AI 自动开票系统」启动")
             reporter.line("  2) 出问题先看 data\\logs，再把整个 logs 目录发给服务商")
         reporter.line(f"  安装日志：{root / 'install.log'}")
         return EXIT_OK
@@ -584,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", help="数据目录（默认 <安装根>\\data）")
     parser.add_argument("--skip-doctor", action="store_true", help="跳过收尾自检（排障用）")
     parser.add_argument("--require-config", action="store_true", help="没有配置就算失败（无人值守安装用）")
+    parser.add_argument("--no-shortcuts", action="store_true", help="不创建桌面/开始菜单快捷方式")
     parser.add_argument("--force", action="store_true", help="允许在非 Windows 上跑（仅开发自测）")
     args = parser.parse_args(argv)
 
@@ -600,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
         skip_doctor=args.skip_doctor,
         require_config=args.require_config,
+        shortcuts=not args.no_shortcuts,
     )
 
 

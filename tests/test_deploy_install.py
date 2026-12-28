@@ -138,7 +138,9 @@ def test_install_then_reinstall_is_idempotent_and_keeps_data(tmp_path):
     version_dir = root / "versions" / "1.0.0"
     assert (version_dir / "site-packages" / "demo_pkg" / "__init__.py").is_file()
     assert (version_dir / "site-packages" / ".installed.json").is_file()
-    assert (root / "bin" / "doctor.cmd").is_file()
+    for name in ("doctor.cmd", "launch.cmd", "setup-config.cmd", "_make_shortcut.ps1"):
+        assert (root / "bin" / name).is_file(), name
+    assert b"\r\n" in (root / "bin" / "launch.cmd").read_bytes()
     assert (root / "install-state.json").is_file()
     assert (data / "config").is_dir() and (data / "secrets").is_dir()
 
@@ -333,3 +335,27 @@ def test_render_is_readable_without_unicode_symbols(tmp_path):
     assert "[OK]" in text
     assert "✓" not in text and "✗" not in text
     assert "结论：" in text
+
+
+def test_bin_scripts_point_at_current_version(tmp_path):
+    layout = setup_mod.ensure_layout(tmp_path / "root", "1.0.0", tmp_path / "data")
+    written = setup_mod.write_bin_scripts(layout)
+    assert {item.name for item in written} == {"doctor.cmd", "launch.cmd", "setup-config.cmd"}
+    launch = (layout["bin_dir"] / "launch.cmd").read_text(encoding="utf-8")
+    assert "app.deploy.launcher" in launch
+    assert "current.txt" in launch
+    assert "INVOICE_SECRET_STORE" in launch
+    config_cmd = (layout["bin_dir"] / "setup-config.cmd").read_text(encoding="utf-8")
+    assert "app.deploy.wizard" in config_cmd
+
+
+def test_create_shortcuts_is_noop_off_windows(tmp_path, capsys):
+    layout = setup_mod.ensure_layout(tmp_path / "root", "1.0.0", tmp_path / "data")
+    reporter = setup_mod.Reporter(None)
+    setup_mod.create_shortcuts(layout, reporter)
+    output = capsys.readouterr().out
+    assert "跳过快捷方式" in output
+
+
+def test_installer_reports_eight_steps():
+    assert setup_mod.TOTAL_STEPS == 8
