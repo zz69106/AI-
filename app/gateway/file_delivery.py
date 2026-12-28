@@ -24,11 +24,10 @@ import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 from app.clock import Clock, iso, plus
 from app.errors import AppError
-from app.gateway.reply import ReplySink
 from app.gateway.wecom_media import (
     CHUNK_SIZE,
     MAX_CHUNKS,
@@ -47,6 +46,12 @@ from app.storage.repo_task import TaskRepo
 
 PENDING_TTL_HOURS = 24
 MAX_ERROR_TEXT = 500
+
+
+class FileReplySink(Protocol):
+    """文件被动回复出口（``AibotReplySink.send_file`` 满足本协议）。"""
+
+    async def send_file(self, frame: Mapping[str, Any], media_id: str) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -74,7 +79,7 @@ class FileDeliveryService:
         notify: PendingNotifyRepo,
         ledger: LedgerRepo,
         clock: Clock,
-        sink: ReplySink,
+        sink: FileReplySink,
         archive_root: str | Path,
         uploader: MediaUploader | None = None,
         uploader_options: UploadOptions | None = None,
