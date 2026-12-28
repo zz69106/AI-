@@ -20,6 +20,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 - S7 群 / 单聊 → 开票主体匹配库：[docs/S7-群与单聊主体绑定.md](docs/S7-群与单聊主体绑定.md)
 - S8 单聊入口放开（T-6 通过后）：[docs/S8-单聊入口.md](docs/S8-单聊入口.md)
 - S9 会话识别与别名（回调没有群名，本机起别名）：[docs/S9-会话识别与别名.md](docs/S9-会话识别与别名.md)
+- S10 发票文件回传（A 通道：被动回复带 PDF）：[docs/S10-发票文件回传.md](docs/S10-发票文件回传.md)
 - 契约与校验器：[contracts/README.md](contracts/README.md)
 - 库表 DDL：[app/storage/migrations/0001_init.sql](app/storage/migrations/0001_init.sql)
   + [0002_archive_backup.sql](app/storage/migrations/0002_archive_backup.sql)
@@ -28,13 +29,14 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
   + [0005_org_credentials.sql](app/storage/migrations/0005_org_credentials.sql)
   + [0006_chat_alias.sql](app/storage/migrations/0006_chat_alias.sql)
   + [0007_chat_last_message.sql](app/storage/migrations/0007_chat_last_message.sql)
+  + [0008_media_delivery.sql](app/storage/migrations/0008_media_delivery.sql)
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
 
-python -m pytest -q tests                            # 348 passed
+python -m pytest -q tests                            # 381 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
@@ -92,7 +94,8 @@ S4 只接入了三个只读工具（查客户/查税号/试算），草稿与真
 其余按 [docs/骨架方案-v1.md](docs/骨架方案-v1.md) §6 的 S5–S6 分阶段接入，每阶段都有回退开关。
 S3 的恢复后对账只留入口（`app/ops/restore.py`，调用即报未实现）。
 本机看板已按 §2.10 落地（[docs/S6-本机看板.md](docs/S6-本机看板.md)），
-但"重发 PDF"只入 `pending_notify` 队列，投递 worker 仍属后续阶段。
+"重发 PDF"入 `pending_notify` 队列；S10 已补 A 通道投递（cache → uploadMedia 三步 →
+被动回复文件，失败入队且不影响任务状态），定时重发 worker 仍属后续阶段。
 
 ## 目录速览
 
@@ -100,7 +103,7 @@ S3 的恢复后对账只留入口（`app/ops/restore.py`，调用即报未实现
 app/config     配置验签与 *_ref 凭据
 app/domain     状态机（迁移唯一写入口）
 app/storage    SQLite 运行库 + 仓储 + 迁移 + 原子写工具
-app/gateway    M1 入站守卫、真实长连接入口与被动回复出口
+app/gateway    M1 入站守卫、真实长连接入口、被动回复出口、S10 文件投递（uploadMedia + media_id 缓存）
 app/orchestrator M2 编排骨架
 app/archive    S3 存档：按年布局、task_id 命名、archive_state 单向
 app/backup     S3 备份：增量/全量、AES-256-GCM、写后回读校验

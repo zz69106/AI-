@@ -30,6 +30,7 @@ from app.console.startup import (
     write_token_file,
 )
 from app.errors import AppError
+from app.gateway.file_delivery import FileDeliveryService
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_reply import AibotReplySink
 from app.main import App, boot, describe
@@ -770,6 +771,16 @@ def cmd_serve_wecom(args: argparse.Namespace) -> int:
         sink=sink,
     )
     try:
+        delivery = FileDeliveryService(
+            db=app.db,
+            tasks=app.tasks,
+            cache=app.media_cache,
+            notify=app.notify,
+            ledger=app.ledger,
+            clock=app.clock,
+            sink=sink,
+            archive_root=app.settings.archive_path,
+        )
         ingress = WeComAibotIngress(
             gateway=app.gateway,
             sink=sink,
@@ -777,6 +788,7 @@ def cmd_serve_wecom(args: argparse.Namespace) -> int:
             provider=app.secrets,
             clock=app.clock,
             lock_path=args.lock_file,
+            delivery=delivery,
         )
         ingress.run()
         return 0

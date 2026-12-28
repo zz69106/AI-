@@ -36,6 +36,8 @@ from app.storage.repo_binding import ChatBindingRepo
 from app.storage.repo_health import HealthRepo
 from app.storage.repo_last_message import ChatLastMessageRepo
 from app.storage.repo_ledger import LedgerRepo
+from app.storage.repo_media import MediaCacheRepo
+from app.storage.repo_notify import PendingNotifyRepo
 from app.storage.repo_org import OrgRepo
 from app.storage.repo_task import TaskRepo
 from app.storage.repo_ticket import TicketRepo
@@ -54,6 +56,8 @@ class App:
     health: HealthRepo
     archive_repo: ArchiveRepo
     backup_repo: BackupRepo
+    media_cache: MediaCacheRepo
+    notify: PendingNotifyRepo
     state_machine: StateMachine
     pipeline: InvoicePipeline
     gateway: SessionGateway
@@ -106,6 +110,8 @@ def boot(
     last_messages = ChatLastMessageRepo()
     archive_repo = ArchiveRepo()
     backup_repo = BackupRepo()
+    media_cache = MediaCacheRepo()
+    notify = PendingNotifyRepo()
     state_machine = StateMachine(db, tasks, ledger, active_clock)
     archive = ArchiveService(
         db=db,
@@ -169,6 +175,8 @@ def boot(
         health=health,
         archive_repo=archive_repo,
         backup_repo=backup_repo,
+        media_cache=media_cache,
+        notify=notify,
         state_machine=state_machine,
         pipeline=pipeline,
         gateway=gateway,

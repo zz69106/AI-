@@ -31,6 +31,13 @@ class AibotReplyClient(Protocol):
         **kwargs: Any,
     ) -> Any: ...
 
+    async def reply(
+        self,
+        frame: Mapping[str, Any],
+        body: Mapping[str, Any],
+        cmd: str | None = None,
+    ) -> Any: ...
+
 
 @dataclass
 class _ReplyContext:
@@ -86,6 +93,24 @@ class AibotReplySink:
 
         delivered = 0
         for reply in context.replies:
+            if reply.kind == "file":
+                if not reply.media_id:
+                    self._logger.warning(
+                        "文件回复缺少 media_id，已跳过（event_id=%s）", context.event_id
+                    )
+                    continue
+                try:
+                    await self.send_file(context.frame, reply.media_id)
+                except Exception as exc:  # noqa: BLE001 - 与文本一样：通道失败只记日志
+                    self._logger.error(
+                        "文件被动回复失败（event_id=%s）：%s: %s",
+                        context.event_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                else:
+                    delivered += 1
+                continue
             if reply.kind != "text":
                 self._logger.warning(
                     "S1 只发送文本被动回复，跳过 kind=%s（event_id=%s）",
@@ -112,3 +137,24 @@ class AibotReplySink:
                 delivered += 1
         context.replies.clear()
         return delivered
+
+    async def send_file(self, frame: Mapping[str, Any], media_id: str) -> Any:
+        """被动回复一个文件消息（``aibot_respond_msg`` + ``msgtype=file``）。
+
+        与文本回复共用同一个 ``headers.req_id``：仍然是"对这条消息的被动回复"，
+        不打开主动发送能力，也不受主动发送的会话范围限制。
+        回执 ``errcode != 0`` 直接抛错，交给投递服务决定重试/入队。
+        """
+        if self._client is None:
+            raise RuntimeError("未绑定长连接客户端，无法发送文件")
+        reply = getattr(self._client, "reply", None)
+        if reply is None:
+            raise RuntimeError("当前长连接客户端没有 reply()，无法被动回复文件")
+        ack = await reply(frame, {"msgtype": "file", "file": {"media_id": media_id}})
+        if isinstance(ack, Mapping):
+            errcode = ack.get("errcode", 0)
+            if errcode not in (0, None):
+                raise RuntimeError(
+                    f"文件被动回复失败 errcode={errcode} errmsg={ack.get('errmsg') or ''}"
+                )
+        return ack
