@@ -15,7 +15,7 @@ from typing import Any
 from contracts.validator import ContractValidationError, validate
 
 from app.config.secrets import SecretProvider
-from app.config.signature import load_key_file, verify_file
+from app.config.signature import load_key_file, parse_key_material, verify_file
 from app.config.settings import Settings
 from app.errors import AppError
 
@@ -38,7 +38,7 @@ def _resolve_key(document: dict[str, Any], key_file: str | Path | None, provider
     ref = ((document.get("security") or {}).get("config_signature") or {}).get("key_ref")
     if ref and provider is not None:
         try:
-            return provider.get(str(ref)).encode("utf-8")
+            return parse_key_material(provider.get(str(ref)).encode("utf-8"))
         except AppError as exc:
             raise AppError(
                 "CFG-5002",

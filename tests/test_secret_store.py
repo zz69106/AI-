@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -132,3 +133,42 @@ def test_env_provider_message_names_variable(monkeypatch):
     with pytest.raises(AppError) as excinfo:
         EnvSecretProvider({}).get("wecom.secret")
     assert "INVOICE_SECRET_WECOM_SECRET" in excinfo.value.message
+
+
+def test_parse_key_material_accepts_hex_and_raw():
+    from app.config.signature import parse_key_material
+
+    key = b"\x01" * 32
+    assert parse_key_material(key.hex().encode("ascii")) == key
+    assert parse_key_material(key) == key
+    with pytest.raises(AppError):
+        parse_key_material(b"  \n")
+
+
+def test_config_signature_key_resolved_from_store(tmp_path):
+    """签名密钥存在凭据库里（hex 文本）时，验签要按 32 字节处理，而不是 64 个 ASCII 字符。"""
+    import json as _json
+
+    from app.config.loader import load_config
+    from app.config.signature import sign_file
+
+    document = _json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "config.example.json").read_text(encoding="utf-8")
+    )
+    document["storage"]["local_runtime"]["path"] = str(tmp_path / "runtime.db")
+    document["storage"]["local_archive"]["path"] = str(tmp_path / "archive")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(_json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+    key = b"\x02" * 32
+    sign_file(config_path, key)
+    store = store_at(tmp_path)
+    store.set("security.config_signing_key", key.hex())
+
+    loaded = load_config(config_path, provider=DpapiSecretProvider(store))
+    assert loaded.settings.tenant_id == "tenant-demo"
+
+    store.set("security.config_signing_key", (b"\x03" * 32).hex())
+    with pytest.raises(AppError) as excinfo:
+        load_config(config_path, provider=DpapiSecretProvider(store))
+    assert excinfo.value.code == "CFG-5002"

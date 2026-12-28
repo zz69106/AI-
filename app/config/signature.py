@@ -21,21 +21,35 @@ SIG_SUFFIX = ".sig"
 ALGO = "hmac-sha256"
 
 
-def load_key_file(path: str | Path) -> bytes:
-    raw = Path(path).read_bytes().strip()
-    if not raw:
-        raise AppError("CFG-5002", f"签名密钥文件为空：{path}", doc_ref="§3.4")
-    # 允许 hex（64 字符）或原始字节两种写法
+def parse_key_material(raw: bytes) -> bytes:
+    """密钥字节：允许 hex（64 字符）或原始字节两种写法。
+
+    凭据库里存的是文本（hex），文件里可能是原始 32 字节，两种都要认，
+    否则"签名验证失败"会被误判成配置被改过。
+    """
+    data = raw.strip()
+    if not data:
+        raise AppError("CFG-5002", "签名密钥为空", doc_ref="§3.4")
     try:
-        text = raw.decode("ascii")
+        text = data.decode("ascii")
     except UnicodeDecodeError:
-        return raw
+        return data
     if len(text) == 64:
         try:
             return bytes.fromhex(text)
         except ValueError:
             pass
-    return raw
+    return data
+
+
+def load_key_file(path: str | Path) -> bytes:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise AppError("CFG-5002", f"签名密钥文件读不出来：{path}（{exc}）", doc_ref="§3.4") from exc
+    if not raw.strip():
+        raise AppError("CFG-5002", f"签名密钥文件为空：{path}", doc_ref="§3.4")
+    return parse_key_material(raw)
 
 
 def compute(data: bytes, key: bytes) -> str:

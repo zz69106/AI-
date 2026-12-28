@@ -20,7 +20,7 @@ from pathlib import Path
 from app.adapters.lemon_cli import error_policy_table
 from app.clock import iso
 from app.config.loader import load_config
-from app.config.secrets import EnvSecretProvider
+from app.config.secrets import resolve_provider
 from app.config.signature import load_key_file, sign_file
 from app.console import DEFAULT_HOST, DEFAULT_PORT, ConsoleServer
 from app.console.startup import (
@@ -80,7 +80,8 @@ def cmd_sign_config(args: argparse.Namespace) -> int:
 
 
 def cmd_check_config(args: argparse.Namespace) -> int:
-    loaded = load_config(args.config, key_file=args.key_file, provider=EnvSecretProvider())
+    provider = resolve_provider(allow_env=getattr(args, "allow_env_secrets", False))
+    loaded = load_config(args.config, key_file=args.key_file, provider=provider)
     print("配置验签与 config/1 校验通过")
     _print_json(
         {
@@ -929,6 +930,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("check-config", help="验签 + config/1 校验（不碰数据库）")
     p.add_argument("--config", required=True)
     p.add_argument("--key-file")
+    p.add_argument(
+        "--allow-env-secrets",
+        action="store_true",
+        help="开发联调用：从环境变量取签名密钥（生产走本机凭据库）",
+    )
     p.set_defaults(func=cmd_check_config)
 
     for name, func, help_text in (
