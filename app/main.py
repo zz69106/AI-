@@ -82,7 +82,7 @@ class App:
         self.db.close()
 
 
-def build_lemon_cli(settings, provider: SecretProvider | None) -> LemonCli:
+def build_lemon_cli(settings, provider: SecretProvider | None) -> LemonWriteCli:
     """真柠檬云 CLI 适配器（草稿与提交共用同一份，节流状态共享）。
 
     配置要真调柠檬云（``lemon.mode=real`` 或 ``allow_confirm=true``）却缺配置/缺凭据时
@@ -191,9 +191,9 @@ def boot(
     lemon_port = lemon if lemon is not None else LemonStub()
 
     # 真 CLI 只装配一次：草稿与提交共用同一个适配器（节流窗口共享，避免 42902）
-    cli_holder: dict[str, LemonCli] = {}
+    cli_holder: dict[str, LemonWriteCli] = {}
 
-    def real_cli() -> LemonCli:
+    def real_cli() -> LemonWriteCli:
         if "cli" not in cli_holder:
             cli_holder["cli"] = build_lemon_cli(settings, provider)
         return cli_holder["cli"]

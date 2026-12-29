@@ -183,7 +183,6 @@ class SessionGateway:
             return self._route_confirm(event, lane="transaction", now=now)
 
         outcome = self.intent.resolve(event)
-        lane = outcome.lane
         if outcome.has_failure:
             return self._finish_failure(event, outcome, now)
         if outcome.is_blocked:
