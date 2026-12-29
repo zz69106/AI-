@@ -20,7 +20,9 @@ def clock() -> FixedClock:
     return FixedClock(dt.datetime(2026, 12, 27, 6, 0, tzinfo=dt.timezone.utc))
 
 
-def write_config(tmp_path: Path, patch=None) -> tuple[Path, Path]:
+def write_config(
+    tmp_path: Path, patch=None, lemon: dict | None = None
+) -> tuple[Path, Path]:
     document = copy.deepcopy(json.loads(TEMPLATE.read_text(encoding="utf-8")))
     document["tenant_id"] = "tenant-test"
     document["wecom"]["corpid"] = "ww-test-corp"
@@ -28,6 +30,8 @@ def write_config(tmp_path: Path, patch=None) -> tuple[Path, Path]:
     document["storage"]["local_archive"]["path"] = str(tmp_path / "archive")
     if patch is not None:
         patch(document)
+    if lemon is not None:
+        document.setdefault("lemon", {}).update(lemon)
 
     config_path = tmp_path / "test.config.json"
     config_path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -45,8 +49,11 @@ def make_app(
     tools=None,
     allow_env_secrets: bool = False,
     patch=None,
+    lemon: dict | None = None,
+    **boot_kwargs,
 ) -> App:
-    config_path, key_path = write_config(tmp_path, patch=patch)
+    """装配一个测试用 App；``patch`` 改配置文档，``lemon`` 只改 ``lemon`` 段，``boot_kwargs`` 透传。"""
+    config_path, key_path = write_config(tmp_path, patch=patch, lemon=lemon)
     return boot(
         config_path,
         key_file=key_path,
@@ -55,6 +62,7 @@ def make_app(
         sink=sink,
         model_client=model or DefaultTestModel(),
         invoice_tools=tools,
+        **boot_kwargs,
     )
 
 

@@ -59,6 +59,7 @@ _SCALARS: dict[str, str] = {
     "draft_ref": "str",
     "remote_task_file": "str",
     "remote_request_id": "str",
+    "submitted_at": "str",
     "invoice_no": "str",
     "invoice_date": "str",
     "pdf_path": "str",
@@ -86,6 +87,7 @@ _JSON_FIELDS = (
     "suspend",
     "reconcile",
     "quote_result",
+    "submit_result",
     "tool_calls",
     "lifecycle",
     "lifecycle_history",
@@ -274,6 +276,47 @@ class TaskRepo:
             "UPDATE dedup_lock SET released_at = ? WHERE lock_key = ? AND released_at IS NULL",
             (at, lock_key),
         )
+
+    def renew_lock(
+        self,
+        tx: sqlite3.Connection,
+        *,
+        lock_key: str,
+        task_id: str,
+        expires_at: str,
+    ) -> int:
+        """续期本任务持有的锁（确认可能晚于兑换 5 分钟，不能因为过期就当成新单）。"""
+        cursor = tx.execute(
+            """
+            UPDATE dedup_lock
+               SET expires_at = ?
+             WHERE lock_key = ? AND task_id = ? AND released_at IS NULL
+            """,
+            (expires_at, lock_key, task_id),
+        )
+        return int(cursor.rowcount)
+
+    def blocking_by_lock(
+        self,
+        tx: sqlite3.Connection,
+        *,
+        lock_key: str,
+        exclude_task_id: str,
+    ) -> dict[str, Any] | None:
+        """同锁键上是否有「已提交但未落定」或「已成功」的其他任务。
+
+        这些任务再提交一次就是重复开票，因此 confirm 必须在加锁检查阶段直接拒绝。
+        """
+        row = tx.execute(
+            """
+            SELECT task_id, state FROM invoice_task
+             WHERE lock_key = ? AND task_id <> ?
+               AND state IN ('SUBMITTING', 'UNKNOWN', 'SUCCEEDED')
+             LIMIT 1
+            """,
+            (lock_key, exclude_task_id),
+        ).fetchone()
+        return None if row is None else dict(row)
 
     def successful_by_lock(self, tx: sqlite3.Connection, lock_key: str) -> dict[str, Any] | None:
         row = tx.execute(

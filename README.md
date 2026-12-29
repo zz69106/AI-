@@ -126,6 +126,29 @@ S3 的恢复后对账只留入口（`app/ops/restore.py`，调用即报未实现
 本机看板已按 §2.10 落地（[docs/S6-本机看板.md](docs/S6-本机看板.md)），
 但"重发 PDF"只入 `pending_notify` 队列，投递 worker 仍属后续阶段。
 
+## 真提交开票（confirm_invoice，默认关闭）
+
+唯一会产生真实发票的动作已接通，但**默认关闭**，三重闸门缺一不可：
+
+1. `config.lemon.allow_confirm` 显式为 `true`（缺省/写错类型一律按关闭）；
+2. 任务停在 `AWAIT_CONFIRM`，授权确认人给出明确口令「确认开票」；
+3. 幂等锁检查通过（同 `lock_key` 无成功/在途任务、锁未被他人持有）。
+
+```bash
+python -m app.cli confirm --config var/dev.config.json --key-file var/dev.config.key \
+  --task-id <TASK_ID> --confirmer zhangsan --confirm-token 确认开票
+```
+
+结果只会是 `SUCCEEDED` / `FAILED_RETRYABLE` / `UNKNOWN`；超时或无法判定一律 `UNKNOWN`，**禁止自动重试**。
+运维命令：`mark-unknown`（提交中卡死兜底）、`reconcile`（UNKNOWN 带证据落定）。
+
+- 首票步骤、观察点与失败对账：[docs/首次真开票操作手册.md](docs/首次真开票操作手册.md)
+
+## 骨架没做什么
+
+真实企微长连接、真实意图解析、真实柠檬云 **draft/试算**、备份/恢复/迁移工具、登录与验证码旁路、本机看板——
+这些按 [docs/骨架方案-v1.md](docs/骨架方案-v1.md) §6 的 S1–S6 分阶段接入，每阶段都有回退开关。
+
 ## 目录速览
 
 ```

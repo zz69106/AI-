@@ -68,6 +68,37 @@ LEMON_REQUIRED_WHEN_REAL = (
 
 
 @dataclass(frozen=True)
+class LemonSettings:
+    """柠檬云 CLI 配置（``config/1`` 的 ``lemon`` 段）。
+
+    ``allow_confirm`` 是「真提交开票」的总闸门，**默认 False**：
+    缺省、写错类型、旧配置没这一段，都按关闭处理——宁可不做也不做错。
+    """
+
+    allow_confirm: bool = False
+    launcher_path: str = ""
+    runtime_dir: str = ""
+    workspace_dir: str = ""
+    cache_dir: str = ""
+    target_version: str = ""
+    api_key_ref: str = ""
+    timeout_seconds: int = 420
+    throttle_seconds: float = 3.0
+
+    @property
+    def cli_ready(self) -> bool:
+        return all(
+            (
+                self.launcher_path.strip(),
+                self.runtime_dir.strip(),
+                self.workspace_dir.strip(),
+                self.cache_dir.strip(),
+                self.api_key_ref.strip(),
+            )
+        )
+
+
+@dataclass(frozen=True)
 class Settings:
     """运行时只读视图（与契约字段一一对应，不做业务推导）。"""
 
@@ -117,6 +148,7 @@ class Settings:
     backup_weekly_full_at: str
     backup_freeze_after_days: int
     telemetry_enabled: bool
+    lemon: LemonSettings
     document: Mapping[str, Any]
 
     def tax_rate_for(self, item_name: str) -> Decimal:
@@ -176,6 +208,20 @@ class Settings:
                 "lemon 段阈值非法：throttle_seconds/cache_ttl_seconds 不得为负，timeout_seconds 必须为正",
                 doc_ref="§3.4",
             )
+        lemon_target_version = str(_optional(document, "lemon.target_version", "0.1.10"))
+        # 同一份 lemon 配置的两种视图（扁平字段给老代码，``lemon`` 对象给闸门）必须同源：
+        # 先算出 ``lemon`` 对象，扁平字段从它取值，避免出现两个互相矛盾的结论。
+        lemon_settings = _lemon_settings(
+            document,
+            launcher_path=lemon_values["launcher_path"],
+            runtime_dir=lemon_values["runtime_dir"],
+            workspace_dir=lemon_values["workspace_dir"],
+            cache_dir=lemon_values["cache_dir"],
+            api_key_ref=lemon_values["api_key_ref"],
+            target_version=lemon_target_version,
+            timeout_seconds=lemon_timeout,
+            throttle_seconds=lemon_throttle,
+        )
         return cls(
             tenant_id=str(_require(document, "tenant_id")),
             corpid=str(_require(document, "wecom.corpid")),
@@ -196,11 +242,11 @@ class Settings:
             lemon_workspace_dir=lemon_values["workspace_dir"],
             lemon_cache_dir=lemon_values["cache_dir"],
             lemon_api_key_ref=lemon_values["api_key_ref"],
-            lemon_target_version=str(_optional(document, "lemon.target_version", "0.1.10")),
+            lemon_target_version=lemon_target_version,
             lemon_throttle_seconds=lemon_throttle,
             lemon_cache_ttl_seconds=lemon_ttl,
             lemon_timeout_seconds=lemon_timeout,
-            lemon_allow_confirm=bool(_optional(document, "lemon.allow_confirm", False)),
+            lemon_allow_confirm=lemon_settings.allow_confirm,
             invoice_default_type=str(_optional(document, "invoice.default_type", "数电普票")),
             tax_rate_policy=MappingProxyType(
                 {
@@ -236,5 +282,49 @@ class Settings:
             backup_weekly_full_at=str(_optional(document, "storage.backup.weekly_full_at", "SUN 03:00")),
             backup_freeze_after_days=int(_optional(document, "storage.backup.freeze_after_days", 14)),
             telemetry_enabled=bool(_optional(document, "ops.telemetry.enabled", False)),
+            lemon=lemon_settings,
             document=MappingProxyType(dict(document)),
         )
+
+
+def _lemon_settings(
+    document: Mapping[str, Any],
+    *,
+    launcher_path: str,
+    runtime_dir: str,
+    workspace_dir: str,
+    cache_dir: str,
+    api_key_ref: str,
+    target_version: str,
+    timeout_seconds: int,
+    throttle_seconds: float,
+) -> LemonSettings:
+    """``lemon`` 段缺省即「真开票关闭」；只在这里做一次类型校验，避免闸门被字符串绕过。
+
+    除 ``allow_confirm`` 外的字段一律由调用方传进来（用的是 ``from_document`` 已经解析好的
+    那份值），不在这里再读一次文档——两条读法一旦分叉，就会出现「只读工具能用、真开票说
+    launcher 不存在」这类互相矛盾的结论。
+    """
+    raw = _optional(document, "lemon", {}) or {}
+    if not isinstance(raw, Mapping):
+        raise AppError("CFG-5002", "配置项 lemon 必须是对象", doc_ref="§3.4")
+
+    allow = raw.get("allow_confirm", False)
+    if not isinstance(allow, bool):
+        raise AppError(
+            "CFG-5002",
+            f"lemon.allow_confirm 必须为布尔值（当前 {allow!r}）；真开票闸门不接受字符串",
+            doc_ref="§3.4",
+        )
+
+    return LemonSettings(
+        allow_confirm=allow,
+        launcher_path=launcher_path,
+        runtime_dir=runtime_dir,
+        workspace_dir=workspace_dir,
+        cache_dir=cache_dir,
+        target_version=target_version,
+        api_key_ref=api_key_ref,
+        timeout_seconds=timeout_seconds,
+        throttle_seconds=throttle_seconds,
+    )

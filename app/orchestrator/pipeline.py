@@ -17,6 +17,7 @@ import json
 import secrets
 import sqlite3
 import uuid
+from pathlib import Path
 from typing import Any, Mapping
 
 from contracts.validator import (
@@ -31,8 +32,15 @@ from app.errors import AppError
 from app.gateway.reply import Reply
 from app.orchestrator.money import split_amount, yuan
 from app.orchestrator.org_binding import OrgResolution, OrgResolver
-from app.orchestrator.ports import LemonPort
+from app.orchestrator.ports import (
+    AuthPort,
+    ConfirmPort,
+    ConfirmRequest,
+    ConfirmResult,
+    LemonPort,
+)
 from app.orchestrator.slots import InvoiceExtraction
+from app.security.redact import redact
 from app.storage.db import Database
 from app.storage.repo_binding import ChatBindingRepo
 from app.storage.repo_health import HealthRepo
@@ -43,6 +51,12 @@ from app.storage.repo_ticket import TicketRepo
 
 ORG_PENDING_MINUTES = 30
 TICKET_TTL_SECONDS = 300
+
+# 真提交开票（不可逆动作）相关常量
+CONFIRM_TOKEN = "确认开票"
+CONFIRM_LOCK_MINUTES = 5
+CONFIRM_RETRY_STATES = frozenset({"FAILED_RETRYABLE", "WAIT_AUTH"})
+WAIT_AUTH_MINUTES = 15
 
 
 def _sha256(text: str) -> str:
@@ -71,6 +85,8 @@ class InvoicePipeline:
         clock: Clock,
         archive: Any | None = None,
         bindings: ChatBindingRepo | None = None,
+        submit: ConfirmPort | None = None,
+        auth: AuthPort | None = None,
     ) -> None:
         self.db = db
         self.sm = state_machine
@@ -87,6 +103,9 @@ class InvoicePipeline:
         self.org_resolver = (
             OrgResolver(orgs=orgs, bindings=bindings) if bindings is not None else None
         )
+        # 提交端口与登录态端口都可注入；未装配时 confirm 直接拒绝，不拿桩糊过去
+        self.submit = submit if submit is not None else getattr(lemon, "confirm", None)
+        self.auth = auth
 
     def _now(self) -> str:
         return iso(self.clock.now())
@@ -694,7 +713,459 @@ class InvoicePipeline:
         )
         return task, Reply(text=text, task_id=task_id)
 
+    # --- 3.5 真提交开票（不可逆；三重闸门缺一不可）----------------------------
+
+    def confirm_invoice(
+        self,
+        task_id: str,
+        *,
+        confirmer: str,
+        confirmation: str,
+        retry: bool = False,
+    ) -> tuple[dict[str, Any], Reply]:
+        """提交开票。
+
+        三重闸门（任意一道不满足都直接拒绝，且不触碰柠檬云）：
+
+        1. 配置闸门 ``lemon.allow_confirm`` 必须显式为 true（默认 false）；
+        2. 状态与确认闸门：任务必须停在 ``AWAIT_CONFIRM``，由授权确认人给出明确口令
+           「确认开票」（``retry=True`` 时额外允许 ``FAILED_RETRYABLE`` / ``WAIT_AUTH``，
+           但 ``UNKNOWN`` 永远不在此列）；
+        3. 幂等锁闸门：同 ``lock_key`` 不能已有成功/未落定的其他任务，锁被他人持有时拒绝；
+           本任务锁过期则续期（确认可能晚于兑换 5 分钟）。
+
+        通过后：先落 ``SUBMITTING`` 再调用 CLI；结果只可能是
+        ``SUCCEEDED`` / ``FAILED_RETRYABLE`` / ``UNKNOWN``（``NEED_AUTH`` 归入
+        ``FAILED_RETRYABLE``，因为契约禁止 ``SUBMITTING → WAIT_AUTH``）。
+        """
+        if not self.settings.lemon.allow_confirm:
+            raise AppError(
+                "CONFIRM_DISABLED",
+                "真提交开票未开启：config.lemon.allow_confirm=false（默认）。"
+                "本调用未触碰柠檬云，也未改变任务状态",
+                doc_ref="§3.4",
+            )
+        if (confirmation or "").strip() != CONFIRM_TOKEN:
+            raise AppError(
+                "CONFIRM_TOKEN_MISMATCH",
+                f"缺少明确确认口令「{CONFIRM_TOKEN}」；不接受默认确认、模糊确认或模型代确认",
+                doc_ref="§2.6",
+            )
+        if confirmer not in self.settings.authorized_confirmer_ids:
+            raise AppError(
+                "CONFIRM_NOT_AUTHORIZED",
+                f"{confirmer!r} 不在授权确认人名单内",
+                doc_ref="§2.6",
+            )
+        if self.submit is None:
+            raise AppError("CONFIRM_NO_PORT", "未装配提交适配器（ConfirmPort）", doc_ref="§2.3")
+
+        now = self._now()
+        with self.db.transaction() as tx:
+            gate = self._gate(tx)
+            if gate is not None:
+                raise gate
+            task = self.tasks.load(tx, task_id)
+            state = task["state"]
+            allowed = {"AWAIT_CONFIRM"} | (set(CONFIRM_RETRY_STATES) if retry else set())
+            if state not in allowed:
+                raise AppError(
+                    "CONFIRM_STATE_INVALID",
+                    f"任务当前状态 {state}，不允许提交开票（允许：{'、'.join(sorted(allowed))}）",
+                    doc_ref="§3.2.1",
+                )
+            if state in CONFIRM_RETRY_STATES:
+                previous = task.get("submit_result") or {}
+                if previous.get("submitted") is True and previous.get("outcome") == "UNKNOWN":
+                    raise AppError(
+                        "CONFIRM_UNKNOWN_NO_RETRY",
+                        "上一次提交结果未确定（UNKNOWN）：禁止重试，必须先人工对账落定",
+                        doc_ref="§3.2.1",
+                    )
+            if int(task.get("attempt") or 0) >= int(task.get("max_attempt") or 3):
+                raise AppError(
+                    "CONFIRM_ATTEMPT_EXHAUSTED",
+                    f"提交次数已达上限 {task.get('max_attempt')}，只能人工对账",
+                    doc_ref="§3.2.1",
+                )
+
+            lock_key = str(task.get("lock_key") or "")
+            if not lock_key:
+                raise AppError(
+                    "CONFIRM_LOCK_MISSING",
+                    "任务没有防重复锁键（主体未绑定或未经点选兑换），禁止提交",
+                    doc_ref="§3.2.1",
+                )
+            succeeded = self.tasks.successful_by_lock(tx, lock_key)
+            if succeeded is not None and succeeded["task_id"] != task_id:
+                raise AppError(
+                    "CONFIRM_DUPLICATE_SUCCEEDED",
+                    f"同锁键任务 {succeeded['task_id']} 已成功开票，禁止重复提交",
+                    doc_ref="§3.2.1",
+                )
+            blocking = self.tasks.blocking_by_lock(tx, lock_key=lock_key, exclude_task_id=task_id)
+            if blocking is not None:
+                raise AppError(
+                    "CONFIRM_LOCK_HELD",
+                    f"同锁键任务 {blocking['task_id']} 正处于 {blocking['state']}，"
+                    "存在重复开票风险，拒绝提交",
+                    doc_ref="§3.2.1",
+                )
+            active = self.tasks.active_lock(tx, lock_key, now)
+            if active is not None and active["task_id"] != task_id:
+                raise AppError(
+                    "CONFIRM_LOCK_HELD",
+                    "5 分钟防重复锁被其他任务持有，拒绝提交",
+                    doc_ref="§3.2.1",
+                )
+
+            task_file = str(task.get("remote_task_file") or task.get("draft_ref") or "").strip()
+            if not task_file or not Path(task_file).is_file():
+                raise AppError(
+                    "CONFIRM_NO_TASK_FILE",
+                    "缺少可复用的柠檬云任务文件（draft 尚未产出真实 task_file）。"
+                    "本次未提交、状态未变；请先完成真实 draft，再确认开票",
+                    doc_ref="§2.3",
+                )
+            envelope = self.tasks.envelope_of(tx, task_id)
+
+        # 登录态闸门（M4 才装配；现在通常为 None）：不可用就挂 WAIT_AUTH，不提交
+        if self.auth is not None and state == "AWAIT_CONFIRM":
+            try:
+                snapshot = dict(self.auth.snapshot())
+            except Exception:                      # noqa: BLE001 - 登录态取不到就当不可用
+                snapshot = {}
+            if snapshot.get("state") != "VALID":
+                return self._enter_wait_auth(task, confirmer, snapshot)
+
+        attempt = int(task.get("attempt") or 0) + 1
+        expires_at = iso(plus(self.clock.now(), minutes=CONFIRM_LOCK_MINUTES))
+        started_at = now
+        lock_owner = f"chat={envelope['chat_id']} user={envelope['initiator_user_id']}"
+
+        def renew_lock(tx: sqlite3.Connection) -> None:
+            if active is None:
+                self.tasks.acquire_lock(
+                    tx,
+                    lock_key=lock_key,
+                    task_id=task_id,
+                    corpid=envelope["corpid"],
+                    org_id=str(task["org_id"]),
+                    lock_owner=lock_owner,
+                    acquired_at=now,
+                    expires_at=expires_at,
+                )
+            else:
+                self.tasks.renew_lock(
+                    tx, lock_key=lock_key, task_id=task_id, expires_at=expires_at
+                )
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=confirmer,
+                action="confirm.submit",
+                outcome="ok",
+                trace_id=task["trace_id"],
+                task_id=task_id,
+                event_id=task["event_id"],
+                corpid=envelope["corpid"],
+                chat_id=envelope["chat_id"],
+                user_id=envelope["initiator_user_id"],
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                detail={
+                    "attempt": attempt,
+                    "task_file_tail": Path(task_file).name[-32:],
+                    "lock_key": lock_key[:12],
+                },
+            )
+
+        # 先写 SUBMITTING 并落库，再调用 CLI：任何进程崩溃都留下「可能已提交」的痕迹
+        self.sm.advance(
+            task_id,
+            "SUBMITTING",
+            event="confirm",
+            by=confirmer,
+            reason="confirmed",
+            patch={
+                "submitted_at": started_at,
+                "attempt": attempt,
+                "confirmed_by": confirmer,
+                "confirmed_at": started_at,
+                "remote_task_file": task_file,
+                "lock_expires_at": expires_at,
+                "last_error_code": None,
+                "suspend": None,                       # 从 WAIT_AUTH 恢复时清掉挂起窗口
+                "submit_result": {
+                    "outcome": "SUBMITTING",
+                    "submitted": True,
+                    "attempt": attempt,
+                    "started_at": started_at,
+                },
+            },
+            within=renew_lock,
+        )
+
+        request = ConfirmRequest(
+            task_id=task_id,
+            task_file=task_file,
+            seller_name=str(task.get("seller_name") or ""),
+            seller_tax_no=str(task.get("seller_tax_no") or ""),
+            buyer_name=str(task.get("buyer_name") or ""),
+            buyer_tax_no=str(task.get("buyer_tax_no") or ""),
+            invoice_type=str(task.get("invoice_type") or ""),
+            amount_with_tax=int(task.get("amount_with_tax") or 0),
+            items=tuple(task.get("items") or ()),
+            attempt=attempt,
+            download_dir=self.settings.archive_path / "invoice-files",
+        )
+        try:
+            result = self.submit.confirm(request)
+        except Exception as exc:                   # noqa: BLE001 - 适配层异常=结果不确定
+            result = ConfirmResult(
+                outcome="UNKNOWN",
+                submitted=True,
+                error_code="LM-ADAPTER",
+                message=f"提交适配器异常：{type(exc).__name__}：{redact(str(exc))}",
+                raw={"stage": "adapter", "exception": type(exc).__name__},
+            )
+
+        return self._apply_confirm_result(
+            task_id=task_id, result=result, attempt=attempt, confirmer=confirmer, started_at=started_at
+        )
+
+    def _enter_wait_auth(
+        self, task: Mapping[str, Any], confirmer: str, snapshot: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], Reply]:
+        now = self._now()
+        updated = self.sm.advance(
+            task["task_id"],
+            "WAIT_AUTH",
+            event="need_auth",
+            by=confirmer,
+            reason="auth_not_valid",
+            patch={
+                "last_error_code": "LM-AUTH",
+                "suspend": {
+                    "reason": "WAIT_AUTH",
+                    "since": now,
+                    "resume_deadline": iso(plus(self.clock.now(), minutes=WAIT_AUTH_MINUTES)),
+                    "attempts": 0,
+                },
+                "submit_result": {
+                    "outcome": "NEED_AUTH",
+                    "submitted": False,
+                    "finished_at": now,
+                    "error_code": "LM-AUTH",
+                    "message": f"税局登录态不可用（{snapshot.get('state') or 'unknown'}），未提交",
+                },
+            },
+        )
+        return updated, Reply(
+            text="税局登录态不可用，本次未提交开票。请重新登录/扫码后再确认；系统不会自动重试。",
+            task_id=task["task_id"],
+        )
+
+    def _apply_confirm_result(
+        self,
+        *,
+        task_id: str,
+        result: ConfirmResult,
+        attempt: int,
+        confirmer: str,
+        started_at: str,
+    ) -> tuple[dict[str, Any], Reply]:
+        now = self._now()
+        pdf_rel = self._archive_relative(result.pdf_path)
+        ofd_rel = self._archive_relative(result.ofd_path)
+        submit_result = redact(
+            {
+                "outcome": result.outcome,
+                "submitted": result.submitted,
+                "attempt": attempt,
+                "started_at": started_at,
+                "finished_at": now,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "error_code": result.error_code,
+                "message": result.message,
+                "invoice_no": result.invoice_no,
+                "invoice_date": result.invoice_date,
+                "artifacts": {
+                    "pdf": pdf_rel,
+                    "ofd": ofd_rel,
+                    "pdf_sha256": result.pdf_sha256,
+                    "missing": list(result.missing_fields),
+                    "local_pdf": result.pdf_path,
+                    "local_ofd": result.ofd_path,
+                },
+                "provider_raw": dict(result.raw),
+            }
+        )
+
+        if result.outcome == "SUCCEEDED":
+            to_state = "SUCCEEDED"
+            patch: dict[str, Any] = {
+                "invoice_no": result.invoice_no,
+                "invoice_date": result.invoice_date,
+                "pdf_path": pdf_rel,
+                "ofd_path": ofd_rel,
+                "pdf_sha256": result.pdf_sha256,
+                "submit_result": submit_result,
+                "last_error_code": result.error_code or None,
+                "tax_bureau_code": str(result.raw.get("result_code") or ""),
+                "tax_bureau_msg": str(result.message or "")[:200],
+            }
+            outcome_audit = "ok"
+        elif result.outcome == "UNKNOWN":
+            to_state = "UNKNOWN"
+            patch = {
+                "last_error_code": result.error_code or "LM-UNKNOWN",
+                "submit_result": submit_result,
+            }
+            outcome_audit = "error"
+        elif result.outcome == "NEED_AUTH":
+            # 契约：SUBMITTING 不能进 WAIT_AUTH（WAIT_AUTH 必须在提交前）。登录失效=确定未开票，
+            # 落 FAILED_RETRYABLE，等重新登录后由人显式重试。
+            to_state = "FAILED_RETRYABLE"
+            patch = {"last_error_code": "LM-AUTH", "submit_result": submit_result}
+            outcome_audit = "error"
+        else:
+            to_state = "FAILED_RETRYABLE"
+            patch = {
+                "last_error_code": result.error_code or "LM-FAILED",
+                "submit_result": submit_result,
+            }
+            outcome_audit = "error"
+
+        updated = self.sm.advance(
+            task_id,
+            to_state,
+            event="confirm_result",
+            by="system",
+            reason=result.outcome,
+            patch=patch,
+        )
+        with self.db.transaction() as tx:
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=confirmer,
+                action="confirm.result",
+                outcome=outcome_audit,
+                error_code=result.error_code or None,
+                trace_id=updated.get("trace_id"),
+                task_id=task_id,
+                event_id=updated.get("event_id"),
+                corpid=updated.get("corpid"),
+                chat_id=updated.get("chat_id"),
+                user_id=updated.get("initiator_user_id"),
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                detail={
+                    "outcome": result.outcome,
+                    "submitted": result.submitted,
+                    "attempt": attempt,
+                    "timed_out": result.timed_out,
+                    "exit_code": result.exit_code,
+                    "invoice_no": result.invoice_no,
+                    "missing": list(result.missing_fields),
+                },
+            )
+        return updated, self._confirm_reply(updated, result, pdf_rel)
+
+    def _confirm_reply(self, task: Mapping[str, Any], result: ConfirmResult, pdf_rel: str) -> Reply:
+        amount = yuan(int(task.get("amount_with_tax") or 0))
+        if result.outcome == "SUCCEEDED":
+            parts = [f"已开具：发票号 {result.invoice_no}"]
+            if result.invoice_date:
+                parts.append(f"开票日期 {result.invoice_date}")
+            parts.append(amount)
+            parts.append("PDF 已存档" if pdf_rel else "PDF 未落地，请到柠檬云/税局后台下载，切勿重复开票")
+            note = "；" + result.message if result.message else ""
+            return Reply(text="｜".join(parts) + note, task_id=task["task_id"])
+        if result.outcome == "NEED_AUTH":
+            return Reply(
+                text="税局登录失效，本次未开票：请重新登录后再确认；系统不会自动重试。",
+                task_id=task["task_id"],
+            )
+        if result.outcome == "FAILED_RETRYABLE":
+            return Reply(
+                text=(
+                    f"提交未成功（{result.error_code or 'LM-FAILED'}）：{result.message}。"
+                    "已确认未开票，可由授权人核对后显式重试；系统不会自动重试。"
+                ),
+                task_id=task["task_id"],
+            )
+        return Reply(
+            text=(
+                f"结果未确定（{result.error_code or 'LM-UNKNOWN'}）：已转入待人工核对（UNKNOWN），"
+                "禁止再次提交。请按《首次真开票操作手册》到税局/柠檬云核对后再落定。"
+            ),
+            task_id=task["task_id"],
+        )
+
+    def _archive_relative(self, path: str) -> str:
+        if not path:
+            return ""
+        try:
+            return str(Path(path).resolve().relative_to(self.settings.archive_path.resolve()))
+        except ValueError:
+            return ""
+
     # --- 4. UNKNOWN 只能人工对账（骨架只提供入口，不做自动落定）----------------
+
+    def mark_unknown(self, task_id: str, *, by: str, reason: str) -> dict[str, Any]:
+        """把「提交中卡死」的任务手工转入 UNKNOWN（进程崩溃 / 断电后的唯一出口）。
+
+        只允许 ``SUBMITTING → UNKNOWN``：这是契约允许的迁移，且 UNKNOWN 不是终态，
+        后续必须用 ``resolve_unknown`` 带证据落定。绝不在这里自动重试。
+        """
+        now = self._now()
+        with self.db.transaction() as tx:
+            task = self.tasks.load(tx, task_id)
+            if task["state"] != "SUBMITTING":
+                raise AppError(
+                    "MARK_UNKNOWN_STATE_INVALID",
+                    f"只有 SUBMITTING 可以手工转 UNKNOWN，当前状态 {task['state']}",
+                    doc_ref="§3.2.1",
+                )
+            previous = dict(task.get("submit_result") or {})
+        merged = {
+            **previous,
+            "outcome": "UNKNOWN",
+            "submitted": True,
+            "finished_at": now,
+            "error_code": "LM-MANUAL",
+            "manual_reason": reason,
+        }
+        updated = self.sm.advance(
+            task_id,
+            "UNKNOWN",
+            event="manual_unknown",
+            by=by,
+            reason="submit_stuck",
+            evidence_ref=reason,
+            patch={"last_error_code": "LM-MANUAL", "submit_result": merged},
+        )
+        with self.db.transaction() as tx:
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=by,
+                action="confirm.mark_unknown",
+                outcome="ok",
+                trace_id=updated.get("trace_id"),
+                task_id=task_id,
+                event_id=updated.get("event_id"),
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                detail={"reason": redact(reason)},
+            )
+        return updated
 
     def resolve_unknown(
         self,
@@ -703,10 +1174,27 @@ class InvoicePipeline:
         conclusion: str,
         by: str,
         evidence: str,
+        invoice_no: str = "",
+        invoice_date: str = "",
+        pdf_path: str = "",
+        ofd_path: str = "",
     ) -> dict[str, Any]:
         if conclusion not in ("SUCCEEDED", "FAILED_FINAL"):
             raise AppError("UNKNOWN_MANUAL_ONLY", "UNKNOWN 只能由人工对账落 SUCCEEDED / FAILED_FINAL", doc_ref="§3.2.1")
         now = self._now()
+        patch: dict[str, Any] = {
+            "reconcile": {"by": by, "at": now, "evidence": evidence, "conclusion": conclusion}
+        }
+        # 对账为「已开票」时补齐发票要素；不提供就保持空，绝不编造
+        if conclusion == "SUCCEEDED":
+            if invoice_no:
+                patch["invoice_no"] = invoice_no
+            if invoice_date:
+                patch["invoice_date"] = invoice_date
+            if pdf_path:
+                patch["pdf_path"] = pdf_path
+            if ofd_path:
+                patch["ofd_path"] = ofd_path
         return self.sm.advance(
             task_id,
             conclusion,
@@ -714,7 +1202,7 @@ class InvoicePipeline:
             by=by,
             reason="manual_reconcile",
             evidence_ref=evidence,
-            patch={"reconcile": {"by": by, "at": now, "evidence": evidence, "conclusion": conclusion}},
+            patch=patch,
         )
 
     # --- 5. 成功后存档（S3）--------------------------------------------------

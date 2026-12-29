@@ -6,8 +6,8 @@
     <launcher> run --workspace <ws> --cache-dir <cache> --target-version <v>
                 --runtime-dir <runtime> -- <子命令> ... --api-key <key>
 
-S4 只接只读子命令；``draft`` / ``confirm`` 不在本模块（真提交默认禁用，见
-``invoice_tools_lemon.LemonInvoiceTools.confirm_invoice``）。
+S4 只接只读子命令；``draft`` / ``confirm`` 这类**写**子命令不在本模块，见
+``app/adapters/lemon_write_cli.py``（那边的失败语义是「提交了没有」，与只读侧的抛异常不同）。
 
 五条硬约束（旧代码踩过的坑，逐条落在这里）：
 
