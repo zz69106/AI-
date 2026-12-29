@@ -9,6 +9,8 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 `buyer_tax_no` 但本轮没有客户事实时，自动补调一次 `search_customer` 再走原有防编造校验
 （命中唯一 → 继续；多候选 → `NEED_CLARIFY`；零命中 → 「未查询到该企业信息」；补查失败 → 原样转述）。
 详见 [docs/S2-意图与槽位.md](docs/S2-意图与槽位.md) §3.1。
+当前分支 `feat/real-draft-group-confirm`：在 M1 骨架 + M2 真提交之上补齐**真实草稿**与**群内确认路由**，
+首次真发票的链路段已齐（`lemon.mode` 默认仍是 `stub`，`allow_confirm` 默认仍是 `false`）。
 
 - 骨架方案：[docs/骨架方案-v1.md](docs/骨架方案-v1.md)
 - S1 真入口与本机验证：[docs/S1-真入口.md](docs/S1-真入口.md)
@@ -29,6 +31,7 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
   + [0005_org_credentials.sql](app/storage/migrations/0005_org_credentials.sql)
   + [0006_chat_alias.sql](app/storage/migrations/0006_chat_alias.sql)
   + [0007_chat_last_message.sql](app/storage/migrations/0007_chat_last_message.sql)
+- 首票手册（含「群消息 → PDF」完整链路）：[docs/首次真开票操作手册.md](docs/首次真开票操作手册.md)
 
 ## 快速开始
 
@@ -36,9 +39,11 @@ S5 在此基础上修「模型有工具却不先查客户」：`_extract` 发现
 pip install -r requirements.txt
 
 python -m pytest -q tests                            # 348 passed
+python -m pytest -q tests                            # 172 passed
 
 python -m app.cli init-dev-config --dir var           # 生成开发配置 + 本机签名密钥
 python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key
+python -m app.cli demo --config var/dev.config.json --key-file var/dev.config.key --confirm   # 顺带走一遍群内确认路由
 python -m app.cli health --config var/dev.config.json --key-file var/dev.config.key
 python -m app.cli lemon-health --config var/dev.config.json --key-file var/dev.config.key
 python scripts/s3_selftest.py                         # S3 自检（合成数据，独立目录）
@@ -97,7 +102,29 @@ python -m app.cli lemon-tool --config var/dev.config.json --key-file var/dev.con
 RECEIVED → PARSED → NEED_ORG →（点选兑换）PARSED → QUOTED → DRAFTED → AWAIT_CONFIRM → 停
 ```
 
-刻意停在 `AWAIT_CONFIRM`：不自动确认、不伪造 `SUCCEEDED`。柠檬云返回值全部带 `STUB-` 前缀，不会伪装成真实回执。
+刻意停在 `AWAIT_CONFIRM`：不自动确认、不伪造 `SUCCEEDED`。桩模式返回值全部带 `STUB-` 前缀，不会伪装成真实回执。
+
+## 真实草稿（draft，`lemon.mode=real` 才走真 CLI）
+
+- 槽位（购方 / 金额 / 项目 / 税率 / 主体）→ `draft-input-<task_id>.json` →
+  `issue-batch-invoice-info-check --input … --pretty --api-key …`（argv 照搬 legacy）；
+- 产出预览与 `task_file`：库里**只存路径与脱敏摘要**（`draft_result`），任务文件正文（含税号/金额）不入库；
+- 失败分两类：参数不全 / 客户不存在（确定失败，留在 `QUOTED`，不原地死磕）；
+  限流 / CLI 故障（可原样重试）；
+- 幂等：入参文件按 `task_id` 固定命名，成功后同一槽位不再调 CLI，不会产出第二份任务文件；
+- `lemon.mode=stub`（默认）完全保持原行为：产出 `STUB-D-…`，confirm 稳定拦在 `CONFIRM_NO_TASK_FILE`。
+
+```bash
+python -m app.cli draft --config var/dev.config.json --key-file var/dev.config.key --task-id <TASK_ID>
+```
+
+## 群内确认路由（发起人 + 二次确认）
+
+- 任务在 `AWAIT_CONFIRM` 时，**发起人**在群里发「确认开票」：
+  第一句只上膛（5 分钟窗口，回预览摘要），第二句才真正提交；
+- 只认发起人：其他人（哪怕在授权名单里）说同样的话不触发，回复与"没有待确认任务"一致；
+- 过期 / 状态不对 / 同群多笔待确认（要求带单号尾号）一律人话拒绝，且**不提交**；
+- 成功或失败都在群里回一条人话；全程不回显税号等敏感信息（只有掩码购方名 + 金额 + 单号尾号）。
 
 ## S1 真入口（企微长连接）
 
@@ -146,7 +173,7 @@ python -m app.cli confirm --config var/dev.config.json --key-file var/dev.config
 
 ## 骨架没做什么
 
-真实企微长连接、真实意图解析、真实柠檬云 **draft/试算**、备份/恢复/迁移工具、登录与验证码旁路、本机看板——
+真实企微长连接（本分支用的仍是会话接入层）、真实意图解析与试算、备份/恢复/迁移工具、登录与验证码旁路、本机看板——
 这些按 [docs/骨架方案-v1.md](docs/骨架方案-v1.md) §6 的 S1–S6 分阶段接入，每阶段都有回退开关。
 
 ## 目录速览
@@ -163,5 +190,12 @@ app/adapters   M3 适配层：只读工具 stub / 真柠檬云 CLI（按 lemon.m
 app/console    本机看板：回环 HTTP、口令换 cookie、只读查询 + 四个白名单动作
 app/ops        启动闸门、健康快照、恢复对账入口（桩）
 scripts/       本机自检脚本（合成数据）
+app/config     配置验签与 *_ref 凭据（含 lemon.mode / allow_confirm）
+app/domain     状态机（迁移唯一写入口 + 非状态留痕 note）
+app/storage    SQLite 运行库 + 仓储 + 迁移（含 confirm_intent）
+app/gateway    M1 入站守卫、群内确认路由、被动回复出口
+app/orchestrator 编排（start → quote → draft → confirm_invoice）
+app/adapters   柠檬云适配层（stub 桩 / real CLI：draft + confirm）
+app/ops        启动闸门与健康快照
 contracts/     五份契约 + validator（唯一真值，骨架只读）
 ```

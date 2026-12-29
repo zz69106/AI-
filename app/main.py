@@ -25,12 +25,13 @@ from app.config.loader import LoadedConfig, load_config
 from app.config.secrets import SecretProvider, resolve_provider
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
+from app.gateway.confirm_route import ConfirmRouter
 from app.gateway.reply import ConsoleReplySink, ReplySink
 from app.gateway.session import SessionGateway
 from app.ops.health import HealthReport, startup_check
 from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import InvoicePipeline
-from app.orchestrator.ports import AuthPort, ConfirmPort
+from app.orchestrator.ports import AuthPort, ConfirmPort, DraftPort
 from app.storage.db import Database
 from app.storage.migrate import apply_migrations
 from app.storage.repo_archive import ArchiveRepo
@@ -77,32 +78,30 @@ class App:
         self.db.close()
 
 
-def build_confirm_port(settings, provider: SecretProvider | None) -> ConfirmPort:
-    """按配置选提交适配器。
+def build_lemon_cli(settings, provider: SecretProvider | None) -> LemonCli:
+    """真柠檬云 CLI 适配器（草稿与提交共用同一份，节流状态共享）。
 
-    ``allow_confirm=false``（默认）→ 桩，且永远走不到提交；
-    ``allow_confirm=true`` 但 CLI 配置/凭据不全 → **拒绝启动**，不允许悄悄退回桩。
+    配置要真调柠檬云（``lemon.mode=real`` 或 ``allow_confirm=true``）却缺配置/缺凭据时
+    **拒绝启动**，不允许悄悄退回桩——那会让人以为在真开票。
     """
     lemon = settings.lemon
-    if not lemon.allow_confirm:
-        return LemonStub()
     if not lemon.cli_ready:
         raise AppError(
             "CFG-5002",
-            "lemon.allow_confirm=true 但 lemon CLI 配置不完整："
+            "需要真调柠檬云 CLI，但 lemon 配置不完整："
             "需要 launcher_path / runtime_dir / workspace_dir / cache_dir / api_key_ref",
             doc_ref="§3.4",
         )
     if not Path(lemon.launcher_path).is_file():
         raise AppError(
             "CFG-5002",
-            "lemon.allow_confirm=true 但 launcher_path 指向的文件不存在；拒绝启动（不允许带病真开票）",
+            "lemon CLI 的 launcher_path 指向的文件不存在；拒绝启动（不允许带病真开票）",
             doc_ref="§3.4",
         )
     if provider is None:
         raise AppError(
             "CFG-5001",
-            "lemon.allow_confirm=true 但当前没有可用的凭据通道（DPAPI / 环境变量），拒绝启动",
+            "需要真调柠檬云 CLI，但当前没有可用的凭据通道（DPAPI / 环境变量），拒绝启动",
             doc_ref="§3.4",
         )
     return LemonWriteCli(
@@ -130,6 +129,7 @@ def boot(
     invoice_tools: Any | None = None,
     lemon: Any | None = None,
     submit: ConfirmPort | None = None,
+    draft: DraftPort | None = None,
     auth: AuthPort | None = None,
 ) -> App:
     active_clock = clock or SystemClock()
@@ -183,6 +183,22 @@ def boot(
     # 只读/写两侧的柠檬云适配器分开装配：``lemon`` 是 S4 只读工具那侧的客户端，
     # ``lemon_port`` 是编排层看到的提交端口（默认桩，allow_confirm=true 才换真 CLI）。
     lemon_port = lemon if lemon is not None else LemonStub()
+
+    # 真 CLI 只装配一次：草稿与提交共用同一个适配器（节流窗口共享，避免 42902）
+    cli_holder: dict[str, LemonCli] = {}
+
+    def real_cli() -> LemonCli:
+        if "cli" not in cli_holder:
+            cli_holder["cli"] = build_lemon_cli(settings, provider)
+        return cli_holder["cli"]
+
+    submit_port = submit
+    if submit_port is None:
+        submit_port = real_cli() if settings.lemon.allow_confirm else LemonStub()
+    draft_port = draft
+    if draft_port is None:
+        draft_port = real_cli() if settings.lemon.mode == "real" else LemonStub()
+
     pipeline = InvoicePipeline(
         db=db,
         state_machine=state_machine,
@@ -196,8 +212,12 @@ def boot(
         clock=active_clock,
         archive=archive,
         bindings=bindings,
-        submit=submit if submit is not None else build_confirm_port(settings, provider),
+        submit=submit_port,
+        draft=draft_port,
         auth=auth,
+    )
+    confirms = ConfirmRouter(
+        db=db, tasks=tasks, pipeline=pipeline, ledger=ledger, clock=active_clock
     )
     gateway = SessionGateway(
         db=db,
@@ -209,6 +229,7 @@ def boot(
         clock=active_clock,
         sink=sink or ConsoleReplySink(),
         last_messages=last_messages,
+        confirms=confirms,
     )
     return App(
         config=loaded,

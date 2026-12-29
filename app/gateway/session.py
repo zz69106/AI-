@@ -28,6 +28,7 @@ from contracts.validator import ContractValidationError, validate
 from app.clock import Clock, iso, parse_iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
+from app.gateway.confirm_route import ConfirmRouter
 from app.gateway.reply import Reply, ReplySink
 from app.orchestrator.intent import IntentResolver
 from app.orchestrator.pipeline import ORG_PENDING_MINUTES, InvoicePipeline
@@ -127,6 +128,7 @@ class SessionGateway:
         clock: Clock,
         sink: ReplySink,
         last_messages: ChatLastMessageRepo | None = None,
+        confirms: ConfirmRouter | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
@@ -137,6 +139,9 @@ class SessionGateway:
         self.clock = clock
         self.sink = sink
         self.last_messages = last_messages or ChatLastMessageRepo()
+        self.confirms = confirms or ConfirmRouter(
+            db=db, tasks=pipeline.tasks, pipeline=pipeline, ledger=ledger, clock=clock
+        )
 
     def ingest(self, frame: Mapping[str, Any]) -> IngestResult:
         now = iso(self.clock.now())
@@ -171,6 +176,11 @@ class SessionGateway:
             handled = self._handle_single_pending(event, now)
             if handled is not None:
                 return handled
+
+        # 两段式确认的第二句（「确认开票」/「确认开票 3f2a1b」）必须先于意图解析拦截：
+        # 它是事务车道里的不可逆动作，但不是新的开票请求；交给模型会被判成缺槽位指令。
+        if self.confirms.matches(event.get("text") or ""):
+            return self._route_confirm(event, lane="transaction", now=now)
 
         outcome = self.intent.resolve(event)
         lane = outcome.lane
@@ -559,6 +569,37 @@ class SessionGateway:
                 received_at=str(event.get("received_at") or now),
                 now=now,
             )
+
+    def _route_confirm(self, event: Mapping[str, Any], *, lane: str, now: str) -> IngestResult:
+        """确认口令 → 确认路由；无论成功失败都必须回一条人话。
+
+        台账行在这里落（``_record``），路由结果再回填 task_id：确认消息同样是
+        「一条消息一条台账」，与开票指令口径一致。
+        """
+        inserted = self._record(
+            event,
+            lane=lane,
+            decision="accepted",
+            decision_code=None,
+            text=str(event.get("text") or ""),
+            task_id=None,
+            now=now,
+        )
+        if not inserted:
+            return IngestResult(accepted=False, duplicate=True, lane=lane)
+        routed = self.confirms.route(event)
+        if routed.task_id:
+            with self.db.transaction() as tx:
+                self.ledger.attach_task(tx, event["event_id"], routed.task_id, lane=lane)
+        self._mark_replied(event["event_id"], "sent")
+        self.sink.send(routed.reply)
+        return IngestResult(
+            accepted=True,
+            lane=lane,
+            task_id=routed.task_id,
+            reply=routed.reply,
+            error_code=routed.error_code,
+        )
 
     def _guard(self, event: Mapping[str, Any]) -> AppError | None:
         try:

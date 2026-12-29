@@ -306,6 +306,10 @@
     "remote_request_id": {
       "type": "string"
     },
+    "draft_result": {
+      "type": "object",
+      "description": "最近一次草稿生成的脱敏摘要 {outcome, retryable, error_code, message, validation_passed, validation_errors, task_status, request_hash, task_file, generated_at}。注意：只存摘要与任务文件路径，**不入库任务文件正文**（含税号/金额，属本机敏感数据）。"
+    },
     "submitted_at": {
       "$ref": "#/$defs/timestamp",
       "description": "提交动作开始时间（进入 SUBMITTING 的同一事务写入）。注意：有它不代表已提交成功，结论只看 state 与 submit_result.outcome。"

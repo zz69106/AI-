@@ -216,6 +216,67 @@ class StateMachine:
             )
         return updated
 
+    # --- 非状态写入 ---------------------------------------------------------
+
+    def note(
+        self,
+        task_id: str,
+        *,
+        patch: Mapping[str, Any],
+        actor: str,
+        action: str,
+        outcome: str = "ok",
+        error_code: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """只写非状态列：``state`` 不变、不产生 ``state_transition``。
+
+        用途是「状态没变但必须留痕」的写入（例如草稿失败：任务仍停在 ``QUOTED`` 等改口径）。
+        仍然过契约校验与实现层不变量，不绕过校验直接 UPDATE。
+        """
+        now = iso(self.clock.now())
+        with self.db.transaction() as tx:
+            current = self.tasks.load(tx, task_id)
+            if current.get("terminal_at"):
+                raise AppError(
+                    "TASK_TERMINAL",
+                    f"任务 {task_id} 已终态，不再接受元数据写入",
+                    doc_ref="§2.2 验收 10",
+                )
+            envelope = self.tasks.envelope_of(tx, task_id)
+            updated = copy.deepcopy(current)
+            for key, value in patch.items():
+                if value is None:
+                    updated.pop(key, None)   # None 表示清除该可选字段
+                else:
+                    updated[key] = value
+            updated["updated_at"] = now
+            try:
+                validate(updated, previous=current)
+            except ContractValidationError as exc:
+                raise _as_app_error(exc) from exc
+            self._invariants(updated)
+            self.tasks.update(tx, updated)
+            self.ledger.audit(
+                tx,
+                at=now,
+                actor=actor,
+                action=action,
+                outcome=outcome,
+                error_code=error_code,
+                trace_id=updated.get("trace_id"),
+                task_id=task_id,
+                event_id=updated.get("event_id"),
+                corpid=envelope.get("corpid"),
+                chat_id=envelope.get("chat_id"),
+                user_id=envelope.get("initiator_user_id"),
+                lane="transaction",
+                object_type="invoice_task",
+                object_id=task_id,
+                detail=dict(detail or {"state": updated["state"]}),
+            )
+        return updated
+
     # --- 实现层补充守卫 -----------------------------------------------------
 
     @staticmethod

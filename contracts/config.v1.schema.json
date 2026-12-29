@@ -183,8 +183,14 @@
     },
     "lemon": {
       "type": "object",
-      "description": "柠檬云官方 CLI 适配层。allow_confirm 是「真提交开票」的总闸门，缺省 false；只有显式写 true 才允许调用 lemon CLI 提交。",
+      "description": "柠檬云官方 CLI 适配层。allow_confirm 是「真提交开票」的总闸门，缺省 false；只有显式写 true 才允许调用 lemon CLI 提交。mode 决定草稿阶段是否真的调 CLI 生成任务文件，缺省 stub。",
       "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["stub", "real"],
+          "default": "stub",
+          "description": "草稿阶段模式：stub＝本地桩（不调 CLI，产出 STUB-D-… 引用，confirm 会安全拒绝）；real＝真调柠檬云 CLI 的 issue-batch-invoice-info-check 生成预览与任务文件。real 要求 CLI 配置完整，否则拒绝启动。"
+        },
         "allow_confirm": {
           "type": "boolean",
           "default": false,

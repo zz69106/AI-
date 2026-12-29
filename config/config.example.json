@@ -49,6 +49,7 @@
     "authorized_confirmer_ids": ["zhangsan", "lisi"]
   },
   "lemon": {
+    "mode": "stub",
     "allow_confirm": false,
     "launcher_path": "",
     "runtime_dir": "../var/lemon/runtime",

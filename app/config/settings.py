@@ -73,8 +73,12 @@ class LemonSettings:
 
     ``allow_confirm`` 是「真提交开票」的总闸门，**默认 False**：
     缺省、写错类型、旧配置没这一段，都按关闭处理——宁可不做也不做错。
+
+    ``mode`` 决定草稿阶段走桩还是走真 CLI，**默认 stub**：
+    只有显式写 ``real``（且 CLI 配置完整）才会真的去柠檬云生成任务文件。
     """
 
+    mode: str = "stub"
     allow_confirm: bool = False
     launcher_path: str = ""
     runtime_dir: str = ""
@@ -213,6 +217,7 @@ class Settings:
         # 先算出 ``lemon`` 对象，扁平字段从它取值，避免出现两个互相矛盾的结论。
         lemon_settings = _lemon_settings(
             document,
+            mode=lemon_mode,
             launcher_path=lemon_values["launcher_path"],
             runtime_dir=lemon_values["runtime_dir"],
             workspace_dir=lemon_values["workspace_dir"],
@@ -290,6 +295,7 @@ class Settings:
 def _lemon_settings(
     document: Mapping[str, Any],
     *,
+    mode: str,
     launcher_path: str,
     runtime_dir: str,
     workspace_dir: str,
@@ -299,11 +305,11 @@ def _lemon_settings(
     timeout_seconds: int,
     throttle_seconds: float,
 ) -> LemonSettings:
-    """``lemon`` 段缺省即「真开票关闭」；只在这里做一次类型校验，避免闸门被字符串绕过。
+    """``lemon`` 段缺省即「真开票关闭」「草稿走桩」；类型校验只在这里做一次。
 
-    除 ``allow_confirm`` 外的字段一律由调用方传进来（用的是 ``from_document`` 已经解析好的
-    那份值），不在这里再读一次文档——两条读法一旦分叉，就会出现「只读工具能用、真开票说
-    launcher 不存在」这类互相矛盾的结论。
+    ``mode`` 与 ``allow_confirm`` 之外的所有字段都由调用方传进来（用的是 ``from_document``
+    已经解析好的那份值），不在这里再读一次文档——两条读法一旦分叉，就会出现
+    「只读工具能用、真开票说 launcher 不存在」这类互相矛盾的结论。
     """
     raw = _optional(document, "lemon", {}) or {}
     if not isinstance(raw, Mapping):
@@ -318,6 +324,7 @@ def _lemon_settings(
         )
 
     return LemonSettings(
+        mode=mode,
         allow_confirm=allow,
         launcher_path=launcher_path,
         runtime_dir=runtime_dir,
