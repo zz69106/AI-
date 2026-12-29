@@ -58,7 +58,7 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "NEED_CLARIFY": frozenset({"PARSED", "EXPIRED", "CANCELLED"}),
     "PARSED": frozenset({"QUOTED", "NEED_ORG", "CANCELLED"}),
     "NEED_ORG": frozenset({"PARSED", "EXPIRED", "CANCELLED"}),
-    "QUOTED": frozenset({"DRAFTED", "CANCELLED"}),
+    "QUOTED": frozenset({"DRAFTED", "NEED_CLARIFY", "CANCELLED"}),
     "DRAFTED": frozenset({"AWAIT_CONFIRM", "CANCELLED"}),
     "AWAIT_CONFIRM": frozenset({"SUBMITTING", "EXPIRED", "WAIT_AUTH", "CANCELLED"}),
     "WAIT_AUTH": frozenset({"SUBMITTING", "CANCELLED", "FAILED_FINAL"}),

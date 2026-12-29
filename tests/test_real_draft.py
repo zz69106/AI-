@@ -183,7 +183,8 @@ def test_draft_retry_after_cli_failure_reuses_input_file_and_can_succeed(tmp_pat
         app.close()
 
 
-def test_draft_validation_failure_is_definite_and_keeps_quoted(tmp_path):
+def test_draft_validation_failure_retreats_to_need_clarify(tmp_path):
+    """参数不全：确定失败，退回 NEED_CLARIFY 等改口径（v1.1 新增的 QUOTED → NEED_CLARIFY）。"""
     check = {
         "validation_passed": False,
         "validation_errors": ["税率不能为空", "明细金额合计与价税合计不一致"],
@@ -197,18 +198,29 @@ def test_draft_validation_failure_is_definite_and_keeps_quoted(tmp_path):
 
         assert exc.value.code == "LM-DPARAM"
         assert exc.value.detail["retryable"] is False
+        assert exc.value.detail["state"] == "NEED_CLARIFY"
+        # 群里能直接念的一句人话，而不是 CLI 原始报文
+        assert "退回待补充" in exc.value.message
         task = _load(app, task_id)
-        assert task["state"] == "QUOTED"
+        assert task["state"] == "NEED_CLARIFY"
         assert task["last_error_code"] == "LM-DPARAM"
         assert task["draft_result"]["retryable"] is False
         assert not task["draft_result"]["validation_passed"]
         assert task["draft_result"]["validation_errors"][0] == "税率不能为空"
         assert not task.get("draft_ref")
 
-        # 失败留痕必须落审计
+        # 退回动作必须是一次真正的状态迁移（可追溯），并且留了原因
         with app.db.transaction() as tx:
+            rows = tx.execute(
+                "SELECT from_state, to_state, event, reason FROM state_transition "
+                "WHERE task_id = ? ORDER BY seq",
+                (task_id,),
+            ).fetchall()
             actions = [row["action"] for row in app.ledger.audit_trail(tx, task_id)]
-        assert "draft.failed" in actions
+        assert (rows[-1]["from_state"], rows[-1]["to_state"]) == ("QUOTED", "NEED_CLARIFY")
+        assert rows[-1]["event"] == "draft_clarify"
+        assert "draft_incomplete" in rows[-1]["reason"]
+        assert "task.transition" in actions
     finally:
         app.close()
 
@@ -226,7 +238,11 @@ def test_draft_buyer_not_found_is_definite_failure(tmp_path):
             app.pipeline.draft(task_id)
         assert exc.value.code == "LM-DBUYER"
         assert exc.value.detail["retryable"] is False
-        assert _load(app, task_id)["draft_result"]["outcome"] == "BUYER_NOT_FOUND"
+        task = _load(app, task_id)
+        assert task["draft_result"]["outcome"] == "BUYER_NOT_FOUND"
+        # 客户不存在同样退回澄清，而不是停在 QUOTED 只写 last_error_code
+        assert task["state"] == "NEED_CLARIFY"
+        assert "查不到这个购方" in exc.value.message
     finally:
         app.close()
 

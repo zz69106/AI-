@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from pathlib import Path
+from typing import Mapping
 
 import pytest
 
+from app.adapters.lemon_write_cli import LemonWriteCli as LemonCli, LemonWriteConfig as LemonCliConfig
+from app.clock import iso
 from app.errors import AppError
 from app.gateway.file_delivery import FileDeliveryService
 from app.gateway.wecom_ingress import WeComAibotIngress
 from app.gateway.wecom_media import CMD_FINISH, CMD_INIT, MediaUploader, UploadOptions
 from app.gateway.wecom_reply import AibotReplySink
+from app.orchestrator.ports import ConfirmResult
 from tests.console_support import need_org_task, succeeded_task
 from tests.media_support import FakeUploadFrames, FileReplyClient
-from tests.skeleton_support import make_app, seed_org
+from tests.skeleton_support import ORDER_TEXT, make_app, seed_org
 from tests.wecom_support import FakeAibotClient
 
 FRAME = {"headers": {"req_id": "req-file-1"}, "body": {"msgid": "msg-file-1"}}
@@ -354,3 +359,204 @@ def test_ingress_deliver_file_uses_real_client_paths(tmp_path):
     }
     assert app.pipeline.task(task["task_id"])["state"] == "SUCCEEDED"
 
+
+
+# --- 端到端（mock）：群消息 → 草稿 → 确认 → 投递 ----------------------------
+
+CHAT_ID = "FIXTURE_CHAT_GROUP_0001"
+# 确认只认授权确认人（config.example.json 的 authorized_confirmer_ids）
+USER_ID = "zhangsan"
+PDF_BYTES = b"%PDF-1.4 selftest-only"
+
+
+class _PdfSubmit:
+    """假提交适配器：把 PDF 写进 download_dir 并回 SUCCEEDED（不碰柠檬云）。"""
+
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def confirm(self, request):
+        self.calls.append(request)
+        target = Path(request.download_dir) / "TEST-ONLY-0001.pdf"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(PDF_BYTES)
+        return ConfirmResult(
+            outcome="SUCCEEDED",
+            submitted=True,
+            invoice_no="TEST-ONLY-0001",
+            invoice_date="2026-12-27",
+            pdf_path=str(target),
+            pdf_sha256=hashlib.sha256(PDF_BYTES).hexdigest(),
+        )
+
+
+def _draft_port(tmp_path: Path):
+    """mock 子进程的真草稿适配器：产出可被 confirm 引用的任务文件。"""
+    launcher = tmp_path / "launcher.exe"
+    launcher.write_text("stub", encoding="utf-8")
+    for name in ("runtime", "workspace", "cache"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    task_file = tmp_path / "lemon-task.json"
+
+    def runner(_cmd, _timeout):
+        document = {
+            "task_status": "drafted",
+            "check_result": {"validation_passed": True, "validation_errors": []},
+        }
+        task_file.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        return 0, json.dumps(document, ensure_ascii=False) + f"\n任务状态已保存到 {task_file}\n", ""
+
+    return LemonCli(
+        LemonCliConfig(
+            launcher=str(launcher),
+            runtime_dir=str(tmp_path / "runtime"),
+            workspace_dir=str(tmp_path / "workspace"),
+            cache_dir=str(tmp_path / "cache"),
+            target_version="0.1.10",
+            api_key="TEST-API-KEY",
+            timeout_seconds=5,
+            throttle_seconds=0,
+        ),
+        runner=runner,
+        sleeper=lambda _s: None,
+    )
+
+
+def _bind_single_org(app) -> None:
+    """只绑一家主体：消息进来即可自动定主体，不必再私聊点选。"""
+    now = iso(app.clock.now())
+    with app.db.transaction() as tx:
+        app.orgs.upsert(
+            tx,
+            tenant_id=app.settings.tenant_id,
+            org_id="org-1",
+            seller_name="杭州示例科技有限公司",
+            seller_tax_no="91330100MA2ABCDE1X",
+            default_invoice_type="数电普票",
+            now=now,
+        )
+        app.bindings.add_org(
+            tx,
+            tenant_id=app.settings.tenant_id,
+            chat_type="group",
+            chat_id=CHAT_ID,
+            org_id="org-1",
+            created_by="test",
+            now=now,
+        )
+
+
+def _text_frame(msgid: str, text: str) -> dict:
+    return {
+        "cmd": "aibot_msg_callback",
+        "headers": {"req_id": f"req-{msgid}"},
+        "body": {
+            "msgid": msgid,
+            "aibotid": "FIXTURE_AIBOT_0001",
+            "chatid": CHAT_ID,
+            "chattype": "group",
+            "from": {"userid": USER_ID},
+            "response_url": "https://example.invalid/response/FIXTURE_GROUP",
+            "msgtype": "text",
+            "text": {"content": text},
+        },
+    }
+
+
+def _chain(tmp_path: Path, client_cls=FakeAibotClient):
+    """装配：单主体群 + 假提交（成功）+ mock 草稿 + 真投递服务。"""
+    sink = AibotReplySink()
+    submit = _PdfSubmit()
+    app = make_app(
+        tmp_path,
+        sink=sink,
+        lemon={
+            "mode": "stub",
+            "allow_confirm": True,
+            "workspace_dir": str(tmp_path / "lemon" / "workspace"),
+        },
+        draft=_draft_port(tmp_path),
+        submit=submit,
+    )
+    _bind_single_org(app)
+    frames = FakeUploadFrames()
+    client = client_cls()
+    delivery, _sleeps = _service(app, frames, client, options=UploadOptions(chunk_size=32))
+    ingress = WeComAibotIngress(
+        gateway=app.gateway,
+        sink=sink,
+        settings=app.settings,
+        provider=app.secrets,
+        clock=app.clock,
+        client=client,
+        delivery=delivery,
+    )
+    return app, ingress, client, frames, submit
+
+
+def test_confirm_success_delivers_pdf_in_same_frame(tmp_path):
+    """真开票成功点：confirm=SUCCEEDED + 产物落地 → 同一帧被动回复 PDF。"""
+    app, ingress, client, frames, submit = _chain(tmp_path)
+    try:
+        first = asyncio.run(ingress.process_frame(_text_frame("msg-o1", ORDER_TEXT)))
+        assert first.accepted and first.task_id
+        task_id = first.task_id
+        app.pipeline.quote(task_id)
+        app.pipeline.draft(task_id)
+        app.pipeline.request_confirm(task_id)
+
+        armed = asyncio.run(ingress.process_frame(_text_frame("msg-c1", "确认开票")))
+        assert "再回复一次" in armed.reply.text
+        done = asyncio.run(ingress.process_frame(_text_frame("msg-c2", "确认开票")))
+
+        assert submit.calls, "确认第二句必须真的走到提交"
+        assert "TEST-ONLY-0001" in done.reply.text
+        # 文件帧与文本回复共用同一个 req_id（被动回复，不另开主动发送）
+        file_replies = [
+            item for item in client.raw_replies if item["body"].get("msgtype") == "file"
+        ]
+        assert len(file_replies) == 1
+        assert file_replies[0]["frame"]["headers"]["req_id"] == "req-msg-c2"
+        assert file_replies[0]["body"]["file"]["media_id"] == "media-1"
+        assert frames.count(CMD_INIT) == 1 and frames.count(CMD_FINISH) == 1
+
+        task = app.pipeline.task(task_id)
+        assert task["state"] == "SUCCEEDED"
+        assert task["archive_state"] == "ARCHIVED"       # 投递前自动落档
+        assert task["pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+        assert len(_cache_rows(app)) == 1
+        assert [row["action"] for row in _audits(app, task_id)].count("media.deliver") == 1
+    finally:
+        app.close()
+
+
+def test_delivery_failure_does_not_touch_invoice_result(tmp_path):
+    """投递失败只入 pending_notify + 审计，开票结果与状态一律不动。"""
+
+    class FileFailClient(FakeAibotClient):
+        async def reply(self, frame, body, cmd=None):
+            if isinstance(body, Mapping) and body.get("msgtype") == "file":
+                return {"errcode": 50001, "errmsg": "file reply rejected"}
+            return await super().reply(frame, body, cmd)
+
+    app, ingress, client, _frames, submit = _chain(tmp_path, FileFailClient)
+    try:
+        first = asyncio.run(ingress.process_frame(_text_frame("msg-o1", ORDER_TEXT)))
+        task_id = first.task_id
+        app.pipeline.quote(task_id)
+        app.pipeline.draft(task_id)
+        app.pipeline.request_confirm(task_id)
+        asyncio.run(ingress.process_frame(_text_frame("msg-c1", "确认开票")))
+        asyncio.run(ingress.process_frame(_text_frame("msg-c2", "确认开票")))
+
+        task = app.pipeline.task(task_id)
+        assert task["state"] == "SUCCEEDED"                # 票已开成，状态不变
+        assert task["archive_state"] == "ARCHIVED"
+        pending = _pending_rows(app)
+        assert len(pending) == 1
+        assert pending[0]["task_id"] == task_id
+        assert "MEDIA" in (pending[0]["last_error"] or "")
+        delivered = [row for row in _audits(app, task_id) if row["action"] == "media.deliver"]
+        assert delivered and delivered[-1]["outcome"] == "error"
+    finally:
+        app.close()

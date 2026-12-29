@@ -414,6 +414,9 @@ class WeComAibotIngress:
                 )
                 return None
             await self.sink.flush()
+            # 开票成功点：确认提交返回 SUCCEEDED 且产物已归档时，同帧被动回复 PDF（A 通道）。
+            # 必须留在 bind(frame) 里，文件帧要复用同一个 req_id。
+            await self._deliver_invoice_file(frame, result)
 
         self.log.info(
             "入站 event_id=%s chat_type=%s chat_id=%s user_id=%s msg_type=%s "
@@ -432,6 +435,102 @@ class WeComAibotIngress:
         return result
 
     # --- 内部 ---------------------------------------------------------------
+
+    def _deliverable_task(self, task_id: str) -> Mapping[str, Any] | None:
+        """能回传文件的前提：任务已 SUCCEEDED 且登记了 PDF 产物（归档在下一步补齐）。"""
+        db = getattr(self.gateway, "db", None)
+        pipeline = getattr(self.gateway, "pipeline", None)
+        if db is None or pipeline is None:
+            return None
+        with db.transaction() as tx:
+            try:
+                task = pipeline.tasks.load(tx, task_id)
+            except LookupError:
+                return None
+        if task.get("state") != "SUCCEEDED" or not task.get("pdf_path"):
+            return None
+        return task
+
+    async def _deliver_invoice_file(self, frame: Mapping[str, Any], result: Any) -> None:
+        """开票成功就回传 PDF；失败绝不改开票结果与状态。
+
+        上传/发送失败由 ``FileDeliveryService`` 自己写 ``pending_notify`` + 审计；
+        这里只兜「投递还没开始就失败」的情况（未装配投递、文件缺失等），同样只写审计。
+        """
+        task_id = getattr(result, "task_id", None)
+        if not getattr(result, "accepted", False) or not task_id:
+            return
+        if self.delivery is None:
+            return
+        task = self._deliverable_task(str(task_id))
+        if task is None:
+            return
+        # 投递前置：产物必须先归档（与看板「重发 PDF」同一口径）。存档失败只写审计，
+        # 这里拿到的任务仍是未归档状态，下面的复检会跳过投递。
+        task = self._ensure_archived(str(task_id), task)
+        if task is None:
+            return
+        try:
+            delivered = await self.deliver_file(frame, str(task_id))
+        except Exception as exc:  # noqa: BLE001 - 回传失败不能影响已开出的票
+            self._audit_delivery_skipped(task, exc)
+            return
+        self.log.info(
+            "发票文件回传：task=%s status=%s cache_hit=%s",
+            task_id,
+            getattr(delivered, "status", "?"),
+            getattr(delivered, "cache_hit", "?"),
+        )
+
+    def _ensure_archived(
+        self, task_id: str, task: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """补一次存档并复检可投递性；存档失败返回 ``None``（跳过投递）。"""
+        if task.get("archive_state") == "ARCHIVED":
+            return task
+        pipeline = getattr(self.gateway, "pipeline", None)
+        if pipeline is None:
+            return None
+        try:
+            refreshed = pipeline.ensure_archived(task_id)
+        except Exception as exc:  # noqa: BLE001 - 存档失败同样不能影响开票结论
+            self._audit_delivery_skipped(task, exc)
+            return None
+        if refreshed.get("archive_state") != "ARCHIVED" or not refreshed.get("pdf_path"):
+            return None
+        return refreshed
+
+    def _audit_delivery_skipped(self, task: Mapping[str, Any], exc: Exception) -> None:
+        code = str(getattr(exc, "code", type(exc).__name__))
+        self.log.error(
+            "发票文件回传未开始（task=%s）：%s: %s",
+            task.get("task_id"),
+            type(exc).__name__,
+            exc,
+        )
+        db = getattr(self.gateway, "db", None)
+        ledger = getattr(self.gateway, "ledger", None)
+        if db is None or ledger is None:
+            return
+        with db.transaction() as tx:
+            ledger.audit(
+                tx,
+                at=iso(self.clock.now()),
+                actor="system",
+                action="media.deliver",
+                outcome="error",
+                error_code=code,
+                trace_id=task.get("trace_id"),
+                task_id=str(task.get("task_id") or "") or None,
+                event_id=task.get("event_id"),
+                corpid=task.get("corpid"),
+                chat_id=task.get("chat_id"),
+                user_id=task.get("initiator_user_id"),
+                lane="system",
+                object_type="invoice_task",
+                object_id=str(task.get("task_id") or "") or None,
+                detail={"stage": "dispatch", "error": type(exc).__name__},
+            )
 
     def _safe_disconnect(self) -> None:
         if self._client is None:

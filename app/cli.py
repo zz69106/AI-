@@ -762,6 +762,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             }
         )
         print("\n说明：本命令只走到 AWAIT_CONFIRM，不自动确认、不伪造 SUCCEEDED（§2.9.5 防编造）。")
+        print(f"[投递] {_delivery_note(task)}")
         print(
             f"真提交：已禁用（lemon.mode={app.settings.lemon_mode}，"
             f"lemon.allow_confirm={app.settings.lemon_allow_confirm}）——本命令不会提交真发票。"
@@ -769,6 +770,20 @@ def cmd_demo(args: argparse.Namespace) -> int:
         return 0
     finally:
         app.close()
+
+
+def _delivery_note(task: dict) -> str:
+    """演示里把「文件回传」这一段也走一遍判断，但不造假票。"""
+    if task["state"] != "SUCCEEDED":
+        return (
+            f"不投递：任务状态={task['state']}（只有 confirm 返回 SUCCEEDED 才回传 PDF；"
+            f"当前 archive_state={task['archive_state']}）→ 群里只会收到文本回复"
+        )
+    if not task.get("pdf_path"):
+        return "不投递：SUCCEEDED 但没有落地 PDF（契约禁止写空 pdf_sha256，等补录后再发）"
+    if task["archive_state"] != "ARCHIVED":
+        return f"待归档：先落档（archive_state={task['archive_state']}）再同帧回传 PDF"
+    return f"投递：同帧被动回复 {task['pdf_path']}（失败只写 pending_notify + 审计，不改开票结果）"
 
 
 def cmd_serve_wecom(args: argparse.Namespace) -> int:

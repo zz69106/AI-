@@ -111,6 +111,23 @@ class ConfirmRouter:
             candidates = [task for task in candidates if str(task["task_id"]).lower().endswith(tail)]
 
         if not candidates:
+            # 草稿阶段「参数不全 / 客户不存在」已把任务退回 NEED_CLARIFY：
+            # 这时用户再来确认，必须给一句能照做的人话，而不是干巴巴的「没有待确认任务」。
+            clarify = self._clarify_task(user_id)
+            if clarify is not None:
+                task_id = str(clarify["task_id"])
+                self._audit(
+                    event,
+                    action="confirm.route",
+                    outcome="denied",
+                    error_code="CONFIRM_NEED_CLARIFY",
+                    task_id=task_id,
+                )
+                return RouteResult(
+                    reply=Reply(text=self.pipeline.clarify_hint(clarify), task_id=task_id),
+                    task_id=task_id,
+                    error_code="CONFIRM_NEED_CLARIFY",
+                )
             self._audit(event, action="confirm.route", outcome="denied", error_code="CONFIRM_NO_TASK")
             return RouteResult(
                 reply=Reply(
@@ -146,6 +163,24 @@ class ConfirmRouter:
         return self._route_single(candidates[0], event, now)
 
     # --- 内部 ---------------------------------------------------------------
+
+    def _clarify_task(self, user_id: str) -> Mapping[str, Any] | None:
+        """发起人名下最近一笔「已退回澄清」的任务（草稿确定失败的那种）。"""
+        if not user_id:
+            return None
+        with self.db.transaction() as tx:
+            row = tx.execute(
+                """
+                SELECT * FROM invoice_task
+                 WHERE initiator_user_id = ?
+                   AND state = 'NEED_CLARIFY'
+                   AND draft_result_json IS NOT NULL
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+        return None if row is None else self.tasks.from_row(row)
 
     def _route_single(
         self, task: Mapping[str, Any], event: Mapping[str, Any], now: str

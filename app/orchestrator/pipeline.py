@@ -26,6 +26,7 @@ from contracts.validator import (
     validate_ticket_redeem,
 )
 
+from app.archive.state import ARCHIVED
 from app.clock import Clock, iso, parse_iso, plus
 from app.domain.state_machine import StateMachine
 from app.errors import AppError
@@ -793,6 +794,34 @@ class InvoicePipeline:
             )
 
         error_code = result.error_code or "LM-DUNKNOWN"
+        if not result.retryable:
+            # 参数不全 / 购方不存在：改口径之前重试多少次都一样，退回澄清（QUOTED → NEED_CLARIFY）。
+            # 环境类故障（RATE_LIMITED / CLI_FAILURE）仍然是「状态不变、可原样重试」。
+            question = self._clarify_text(task, result)
+            self.sm.advance(
+                task_id,
+                "NEED_CLARIFY",
+                event="draft_clarify",
+                by="system",
+                reason="draft_incomplete:" + str(result.error_code or "unknown"),
+                patch={
+                    "last_error_code": error_code,
+                    "draft_result": draft_result,
+                    "draft_ref": None,
+                },
+            )
+            raise AppError(
+                error_code,
+                question,
+                doc_ref="§2.3",
+                detail={
+                    "retryable": False,
+                    "outcome": result.outcome,
+                    "state": "NEED_CLARIFY",
+                    "fields": self._clarify_fields(result),
+                },
+            )
+
         self.sm.note(
             task_id,
             patch={"last_error_code": error_code, "draft_result": draft_result},
@@ -812,6 +841,43 @@ class InvoicePipeline:
             result.message or "草稿生成失败",
             doc_ref="§2.3",
             detail={"retryable": result.retryable, "outcome": result.outcome},
+        )
+
+    @staticmethod
+    def _clarify_fields(result: DraftResult) -> list[str]:
+        """把草稿失败落到「要用户补哪几项」，避免群里只说一句「失败了」。"""
+        if result.outcome == "BUYER_NOT_FOUND":
+            return ["buyer_name", "buyer_tax_no"]
+        fields = [str(item) for item in (result.validation_errors or ()) if str(item)]
+        return fields or ["buyer_name", "buyer_tax_no", "amount_with_tax", "items"]
+
+    def clarify_hint(self, task: Mapping[str, Any]) -> str:
+        """已退回澄清的任务，给群里/看板的一句人话（从 ``draft_result`` 还原原因）。"""
+        draft = dict(task.get("draft_result") or {})
+        return self._clarify_text(
+            task,
+            DraftResult(
+                outcome=str(draft.get("outcome") or ""),
+                retryable=bool(draft.get("retryable")),
+                error_code=str(draft.get("error_code") or task.get("last_error_code") or ""),
+                message=str(draft.get("message") or ""),
+            ),
+        )
+
+    def _clarify_text(self, task: Mapping[str, Any], result: DraftResult) -> str:
+        """群里能直接念的一句人话（不带 CLI 原始报文细节）。"""
+        tail = str(task["task_id"])[-6:]
+        if result.outcome == "BUYER_NOT_FOUND":
+            return (
+                f"柠檬云里查不到这个购方（{mask_name(str(task.get('buyer_name') or ''))}），"
+                f"任务号末 6 位 {tail} 已退回待补充：请确认购方名称和税号，"
+                "或在柠檬云客户里先建好这家，再重新发一句开票指令。"
+            )
+        detail = str(result.message or "").strip()
+        suffix = f"（{detail[:80]}）" if detail else ""
+        return (
+            f"这张票的开票要素不全或有误{suffix}，任务号末 6 位 {tail} 已退回待补充。"
+            "请把购方名称、税号、金额和品名一次说清楚，再重新发一句开票指令。"
         )
 
     def _draft_request(self, task: Mapping[str, Any]) -> DraftRequest:
@@ -1213,6 +1279,57 @@ class InvoicePipeline:
                 },
             )
         return updated, self._confirm_reply(updated, result, pdf_rel)
+
+    def ensure_archived(self, task_id: str, *, by: str = "system") -> dict[str, Any]:
+        """投递前保证产物已归档（S3）：已归档直接返回，未归档且本地有文件就补一次。
+
+        回传文件的前置条件是 ``archive_state=ARCHIVED``（与看板「重发 PDF」同一口径），
+        所以「开票成功 → 回传 PDF」中间必须有这一步。存档失败不改开票结论：只写审计，
+        ``archive_state`` 留在原值，调用方据此跳过投递，之后仍可 ``archive-task`` 补录重发。
+        """
+        with self.db.transaction() as tx:
+            task = self.tasks.load(tx, task_id)
+        if task.get("state") != "SUCCEEDED" or task.get("archive_state") == ARCHIVED:
+            return task
+        if self.archive is None:
+            return task
+        artifacts: dict[str, bytes] = {}
+        for kind, key in (("pdf", "pdf_path"), ("ofd", "ofd_path")):
+            rel = str(task.get(key) or "")
+            if not rel:
+                continue
+            try:
+                artifacts[kind] = (Path(self.settings.archive_path) / rel).read_bytes()
+            except OSError:
+                continue
+        if "pdf" not in artifacts:
+            # 没有 PDF 就没有可回传的东西，留给人工补录。
+            return task
+        try:
+            self.archive.archive_task(task_id, artifacts, by=by)
+        except (AppError, OSError) as exc:
+            with self.db.transaction() as tx:
+                self.ledger.audit(
+                    tx,
+                    at=self._now(),
+                    actor=by,
+                    action="archive.auto",
+                    outcome="error",
+                    error_code=str(getattr(exc, "code", "ARCHIVE_FAILED")),
+                    trace_id=task.get("trace_id"),
+                    task_id=task_id,
+                    event_id=task.get("event_id"),
+                    corpid=task.get("corpid"),
+                    chat_id=task.get("chat_id"),
+                    user_id=task.get("initiator_user_id"),
+                    lane="system",
+                    object_type="invoice_task",
+                    object_id=task_id,
+                    detail={"stage": "before_deliver", "error": type(exc).__name__},
+                )
+            return task
+        with self.db.transaction() as tx:
+            return self.tasks.load(tx, task_id)
 
     def _confirm_reply(self, task: Mapping[str, Any], result: ConfirmResult, pdf_rel: str) -> Reply:
         amount = yuan(int(task.get("amount_with_tax") or 0))
