@@ -48,16 +48,42 @@ def load_frame(name: str) -> dict[str, Any]:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+class FakeWsManager:
+    """模拟 SDK 的私有上传通道（P4 实测的那条：send_reply(req_id, body, cmd)）。"""
+
+    def __init__(self) -> None:
+        self.frames: list[dict[str, Any]] = []
+
+    async def send_reply(self, req_id: str, body: Mapping[str, Any], cmd: str) -> dict[str, Any]:
+        self.frames.append({"req_id": req_id, "body": dict(body), "cmd": cmd})
+        if cmd == "aibot_upload_media_init":
+            return {"errcode": 0, "body": {"upload_id": "upload-integration"}}
+        if cmd == "aibot_upload_media_finish":
+            return {"errcode": 0, "body": {"media_id": "media-integration", "type": "file"}}
+        return {"errcode": 0}
+
+
 class FakeAibotClient:
-    """模拟 SDK 的最小接口：注册事件、单帧被动回复、断开。"""
+    """模拟 SDK 的最小接口：注册事件、单帧被动回复、上传、断开。"""
 
     def __init__(self) -> None:
         self.handlers: dict[str, Any] = {}
         self.replies: list[dict[str, Any]] = []
+        self.raw_replies: list[dict[str, Any]] = []
         self.disconnected = False
+        self._ws_manager = FakeWsManager()
 
     def on(self, event: str, handler: Any) -> None:
         self.handlers[event] = handler
+
+    async def reply(
+        self,
+        frame: Mapping[str, Any],
+        body: Mapping[str, Any],
+        cmd: str | None = None,
+    ) -> dict[str, Any]:
+        self.raw_replies.append({"frame": frame, "body": dict(body), "cmd": cmd})
+        return {"errcode": 0}
 
     async def reply_stream(
         self,

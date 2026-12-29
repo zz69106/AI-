@@ -199,12 +199,14 @@ class WeComAibotIngress:
         logger: logging.Logger | Any | None = None,
         client: Any | None = None,
         stop_callback: Callable[[], None] | None = None,
+        delivery: Any | None = None,
     ) -> None:
         self.gateway = gateway
         self.sink = sink
         self.settings = settings
         self.provider = provider
         self.clock = clock
+        self.delivery = delivery
         self.log = SafeLogger(logger or logging.getLogger("app.gateway.wecom"))
         self.sink.set_logger(self.log)
         self._client = client
@@ -222,6 +224,24 @@ class WeComAibotIngress:
     def attach_client(self, client: Any) -> None:
         self._client = client
         self.sink.attach(client)
+        if self.delivery is not None:
+            # 上传帧只能复用已认证的长连接；延迟到客户端就绪后再绑定 uploader。
+            self.delivery.attach_client(client)
+
+    async def deliver_file(self, frame: Mapping[str, Any], task_id: str) -> Any:
+        """把指定任务已归档的 PDF 被动回复出去（A 通道）。
+
+        入口留给"开票成功"那一步调用：拿到 SUCCEEDED + 已归档产物后，
+        用触发本次请求的帧调用本方法即可；失败只入 ``pending_notify``，
+        不影响任务状态。
+        """
+        if self.delivery is None:
+            raise AppError(
+                "MEDIA_DELIVERY_UNAVAILABLE",
+                "当前运行入口未装配文件投递服务",
+                doc_ref="S10",
+            )
+        return await self.delivery.deliver_task(frame, task_id)
 
     def _client_options(self) -> dict[str, Any]:
         """解析 ref 并返回 SDK 选项。只在内存中出现 Secret，不写日志。"""
