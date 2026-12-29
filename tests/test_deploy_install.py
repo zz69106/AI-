@@ -359,3 +359,73 @@ def test_create_shortcuts_is_noop_off_windows(tmp_path, capsys):
 
 def test_installer_reports_eight_steps():
     assert setup_mod.TOTAL_STEPS == 8
+
+
+# ---------------------------------------------------------------------------
+# 组包闸门：桌面窗口依赖必须真的在离线包里
+# ---------------------------------------------------------------------------
+
+
+def make_named_wheel(path: Path, dist: str, version: str, members: dict[str, str]) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, body in members.items():
+            archive.writestr(name, body)
+        archive.writestr(
+            f"{dist}-{version}.dist-info/METADATA",
+            f"Metadata-Version: 2.1\nName: {dist}\nVersion: {version}\n",
+        )
+    return path
+
+
+def fill_desktop_wheels(wheels: Path) -> None:
+    make_named_wheel(
+        wheels / "pywebview-5.4-py3-none-any.whl",
+        "pywebview",
+        "5.4",
+        {
+            "webview/__init__.py": "",
+            "webview/lib/Microsoft.Web.WebView2.Core.dll": "dll",
+            "webview/lib/runtimes/win-x64/native/WebView2Loader.dll": "dll",
+        },
+    )
+    make_named_wheel(
+        wheels / "pythonnet-3.0.5-py3-none-any.whl",
+        "pythonnet",
+        "3.0.5",
+        {"pythonnet/__init__.py": "", "pythonnet/runtime/Python.Runtime.dll": "dll"},
+    )
+    make_named_wheel(wheels / "clr_loader-0.2.10-py3-none-any.whl", "clr_loader", "0.2.10", {"clr_loader/__init__.py": ""})
+    make_named_wheel(wheels / "bottle-0.13.4-py2.py3-none-any.whl", "bottle", "0.13.4", {"bottle.py": ""})
+    make_named_wheel(wheels / "proxy_tools-0.1.0-py3-none-any.whl", "proxy_tools", "0.1.0", {"proxy_tools/__init__.py": ""})
+
+
+def test_verify_wheels_accepts_complete_set(tmp_path):
+    fill_desktop_wheels(tmp_path)
+    build_mod.verify_wheels(tmp_path)          # 不抛异常即通过
+
+
+def test_verify_wheels_rejects_missing_pythonnet(tmp_path):
+    fill_desktop_wheels(tmp_path)
+    (tmp_path / "pythonnet-3.0.5-py3-none-any.whl").unlink()
+    with pytest.raises(build_mod.BuildError) as excinfo:
+        build_mod.verify_wheels(tmp_path)
+    assert "pythonnet" in str(excinfo.value)
+
+
+def test_verify_wheels_rejects_wheel_without_webview2_loader(tmp_path):
+    fill_desktop_wheels(tmp_path)
+    make_named_wheel(
+        tmp_path / "pywebview-5.4-py3-none-any.whl",
+        "pywebview",
+        "5.4",
+        {"webview/__init__.py": ""},
+    )
+    with pytest.raises(build_mod.BuildError) as excinfo:
+        build_mod.verify_wheels(tmp_path)
+    assert "WebView2Loader" in str(excinfo.value)
+
+
+def test_windows_only_packages_cover_pywebview_backend():
+    # pythonnet 的 marker 是 sys_platform == "win32"，Linux 构建机解析不到，必须显式补
+    assert "pythonnet" in build_mod.WINDOWS_ONLY_PACKAGES
+    assert "proxy-tools" in build_mod.SDIST_ONLY_PACKAGES

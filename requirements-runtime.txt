@@ -3,3 +3,8 @@
 jsonschema>=4.0
 wecom-aibot-python-sdk>=1.0.2,<2
 cryptography>=42
+
+# 桌面窗口套壳：WebView2 后端（详见 docs/S11-桌面窗口.md）
+# pywebview 自带 Microsoft.Web.WebView2 的 .NET 程序集与 WebView2Loader.dll，
+# 运行时（Edge WebView2 Runtime）用系统自带的，不随包分发。
+pywebview>=5.4,<6

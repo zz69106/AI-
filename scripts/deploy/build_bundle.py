@@ -11,6 +11,13 @@ payload/src/                    app/ + contracts/ + config/ + docs/
 payload/manifest.json           逐文件 sha256 + 版本 + Python 版本
 ```
 
+依赖侧有两个"坑"，在本脚本里就地处理掉（见 ``SDIST_ONLY_PACKAGES`` /
+``WINDOWS_ONLY_PACKAGES``）：
+
+- ``proxy-tools``（pywebview 的传递依赖）只发 sdist：构建机上打成 wheel，客户机仍只解包 wheel；
+- ``pythonnet`` 带 ``sys_platform == "win32"`` 标记，在 Linux 构建机上会被跳过：
+  按目标平台显式补拉，并在 ``verify_wheels`` 里检查 ``Python.Runtime.dll`` 真的在 wheel 里。
+
 为什么不用 PyInstaller：跨平台打不出 Windows exe；嵌入式 Python 方案能在本流水线里
 组装、校验、单测，唯一需要真机的只有"双击安装"这一步（见 docs/S10 的验收清单）。
 
@@ -57,6 +64,21 @@ SRC_FILES = ("README.md", RUNTIME_REQUIREMENTS)
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache", ".git", "var", "dist", "tests"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".key", ".sig"}
 
+#: 只发 sdist 的纯 Python 包（pywebview 的传递依赖）：在构建机上打成 wheel，
+#: 客户机仍然只解包 wheel，不需要 pip、不需要编译器。
+SDIST_ONLY_PACKAGES = ("proxy-tools",)
+#: 带 ``sys_platform == "win32"`` 标记的依赖在 Linux 构建机上会被过滤掉，
+#: 必须按目标平台显式再拉一遍，否则装到客户机上 ``import webview`` 直接失败。
+WINDOWS_ONLY_PACKAGES = ("pythonnet",)
+#: 装完必须存在的发行包；缺一个就当场终止构建，别把坏包发给客户。
+REQUIRED_WHEEL_DISTS = ("pywebview", "pythonnet", "clr_loader", "bottle", "proxy_tools")
+#: 必须真的躺在 wheel 里的本机 DLL（pywebview 靠它们找 WebView2 运行时）
+REQUIRED_WHEEL_FILES = (
+    ("pywebview", "runtimes/win-x64/native/WebView2Loader.dll"),
+    ("pywebview", "Microsoft.Web.WebView2.Core.dll"),
+    ("pythonnet", "Python.Runtime.dll"),
+)
+
 README_TXT = """AI 自动开票系统 · 安装说明
 ================================
 
@@ -65,9 +87,11 @@ README_TXT = """AI 自动开票系统 · 安装说明
 2. 双击 setup.cmd，等它跑完。不需要预装 Python，也不需要联网。
 3. 装完运行 bin\\setup-config.cmd 完成首次配置，
    然后双击桌面快捷方式启动。
-4. 装到哪里：%LOCALAPPDATA%\\AIInvoice
+4. 启动后会打开一个没有地址栏的窗口，那就是看板；关掉窗口就是退出系统。
+   窗口打不开时会自动用默认浏览器打开，功能一样。
+5. 装到哪里：%LOCALAPPDATA%\\AIInvoice
    数据（配置、凭据、发票存档、日志）在 data 子目录，卸载不会删除。
-5. 出问题：把 data\\logs 整个目录和安装目录下的 install.log 一起发给服务商。
+6. 出问题：把 data\\logs 整个目录和安装目录下的 install.log 一起发给服务商。
 """
 
 
@@ -145,6 +169,79 @@ def write_pin(archive: Path) -> Path:
     return pin
 
 
+def build_sdist_wheel(package: str, cache_dir: Path) -> Path:
+    """把只发 sdist 的纯 Python 包在构建机上打成 wheel，返回 wheel 目录。
+
+    这一步只在构建机（能联网、有 setuptools）发生；客户机永远只解包 wheel。
+    """
+    wheel_dir = cache_dir / "sdist-wheels"
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    pattern = package.replace("-", "_")
+    existing = sorted(wheel_dir.glob(f"{pattern}-*.whl"))
+    if not existing:
+        src_dir = cache_dir / "sdist"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        download = [
+            sys.executable,
+            "-m",
+            "pip",
+            "download",
+            "--no-deps",
+            "--no-binary=:all:",
+            package,
+            "-d",
+            str(src_dir),
+        ]
+        print(f"拉取 {package} 源码包：" + " ".join(download))
+        if subprocess.run(download, text=True).returncode != 0:
+            raise BuildError(f"{package} 只有源码包，下载失败；离线环境请用 --wheels-dir 指定现成目录。")
+        archives = sorted(src_dir.glob(f"{pattern}-*.tar.gz"))
+        if not archives:
+            raise BuildError(f"没找到 {package} 的源码包（{src_dir}）")
+        build = [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "-w",
+            str(wheel_dir),
+            str(archives[-1]),
+        ]
+        print(f"在构建机上打成 wheel：" + " ".join(build))
+        if subprocess.run(build, text=True).returncode != 0:
+            raise BuildError(f"{package} 打 wheel 失败（构建机缺 setuptools/wheel？）")
+        existing = sorted(wheel_dir.glob(f"{pattern}-*.whl"))
+    if not existing:
+        raise BuildError(f"{package} 打 wheel 后仍找不到产物（{wheel_dir}）")
+    return wheel_dir
+
+
+def wheel_contains(wheel: Path, suffix: str) -> bool:
+    with zipfile.ZipFile(wheel) as archive:
+        return any(name.endswith(suffix) for name in archive.namelist())
+
+
+def verify_wheels(wheels_dir: Path) -> None:
+    """构建侧的最后一道闸：缺包、或 wheel 里少了本机 DLL，就直接失败。
+
+    这两类问题的表象都是"装完能启动但窗口起不来"，到客户机上才发现成本太高。
+    """
+    wheels = sorted(wheels_dir.glob("*.whl"))
+    present = {wheel.name.split("-")[0].replace("_", "-").lower(): wheel for wheel in wheels}
+    missing = [name for name in REQUIRED_WHEEL_DISTS if name.replace("_", "-").lower() not in present]
+    if missing:
+        raise BuildError(
+            "离线依赖里缺：" + "、".join(missing) + "（桌面窗口会退化，甚至启动失败）"
+        )
+    for dist, suffix in REQUIRED_WHEEL_FILES:
+        wheel = present[dist.replace("_", "-").lower()]
+        if not wheel_contains(wheel, suffix):
+            raise BuildError(f"{wheel.name} 里没有 {suffix}：这个 wheel 不是官方构建，换一个来源重试。")
+    print(f"      校验通过：{len(wheels)} 个 wheel，含 WebView2 加载器与 pythonnet 运行时")
+
+
 def ensure_wheels(cache_dir: Path, *, provided: Path | None = None, refresh: bool = False) -> Path:
     if provided is not None:
         if not provided.is_dir():
@@ -162,6 +259,13 @@ def ensure_wheels(cache_dir: Path, *, provided: Path | None = None, refresh: boo
         print(f"复用已缓存的 wheel：{target}")
         return target
     target.mkdir(parents=True, exist_ok=True)
+
+    # 只有 sdist 的纯 Python 包：先在本机打成 wheel，再作为本地索引参与解析
+    local_indexes = [build_sdist_wheel(name, cache_dir) for name in SDIST_ONLY_PACKAGES]
+    for wheel_dir in local_indexes:
+        for wheel in sorted(wheel_dir.glob("*.whl")):
+            shutil.copyfile(wheel, target / wheel.name)
+
     command = [
         sys.executable,
         "-m",
@@ -177,6 +281,8 @@ def ensure_wheels(cache_dir: Path, *, provided: Path | None = None, refresh: boo
         "-d",
         str(target),
     ]
+    for wheel_dir in local_indexes:
+        command += ["--find-links", str(wheel_dir)]
     print("拉取 Windows wheel：" + " ".join(command))
     result = subprocess.run(command, text=True)
     if result.returncode != 0:
@@ -184,6 +290,26 @@ def ensure_wheels(cache_dir: Path, *, provided: Path | None = None, refresh: boo
             "pip download 失败。离线环境请用 --wheels-dir 指定现成目录；"
             "联网环境请检查 pip 是否可用、网络是否能访问 PyPI。"
         )
+
+    # 目标平台的 sys_platform 标记在 Linux 构建机上不成立，Windows 专属依赖要显式补
+    extra = [
+        sys.executable,
+        "-m",
+        "pip",
+        "download",
+        "--only-binary=:all:",
+        "--platform",
+        PLATFORM_TAG,
+        "--python-version",
+        PYTHON_TAG,
+        *WINDOWS_ONLY_PACKAGES,
+        "-d",
+        str(target),
+    ]
+    print("补拉 Windows 专属依赖：" + " ".join(extra))
+    if subprocess.run(extra, text=True).returncode != 0:
+        raise BuildError("Windows 专属依赖（pythonnet）拉取失败：桌面窗口会退化。")
+    verify_wheels(target)
     return target
 
 

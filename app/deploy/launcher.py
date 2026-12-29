@@ -1,16 +1,21 @@
 """桌面启动器：一次拉起长连接与看板两个子进程，并负责"别把客户扔在报错里"。
 
-职责边界：只管进程、端口、日志，不碰业务逻辑（不 import app.main）。
+职责边界：只管进程、端口、日志、窗口，不碰业务逻辑（不 import app.main）。
 
 - 单实例：``launcher.lock`` 文件锁（Windows ``msvcrt.locking`` / POSIX ``flock``）；
-  重复双击不开第二个进程，直接把看板地址丢给浏览器并提示"已在运行"；
+  重复双击不开第二个进程，直接把看板地址丢给窗口或浏览器并提示"已在运行"；
 - 端口：先试 ``install-state.json`` 里记录的端口，被占就按 +1 往后找；
   换过端口会明确告诉用户，并写回 state（下次还用新的）；
+- 窗口：服务**真的开始应答之后**才开无地址栏的原生窗口（``app.deploy.desktop``），
+  地址取实际选中的端口；WebView2 不可用就回退默认浏览器 + 一条日志，不弹错误；
+  窗口关闭 = 停止系统（子进程全部回收，不留后台）；
+- 控制台：``--console keep|minimize|hide``，默认最小化——出问题时还能从任务栏翻出日志；
 - 崩溃：子进程退出后按 3s / 10s / 30s 退避重启；连续 3 次仍失败就停手，
   打印三条人话自查与日志路径，不再无限重启刷日志；
 - 日志：两个子进程的 stdout/stderr 落 ``data/logs/<name>-YYYYMMDD.log``，
-  5MB × 5 轮转；控制台同时回显，前缀 ``[wecom]`` / ``[console]``；
-- 退出：Ctrl+C / 关窗口 → 先 terminate，10 秒没退再 kill，避免 SQLite WAL 留半截。
+  5MB × 5 轮转；控制台同时回显，前缀 ``[wecom]`` / ``[console]``；启动器自己一行一记落
+  ``launcher-YYYYMMDD.log``（窗口降级这类事只在启动器视角里看得到）；
+- 退出：关窗口 / Ctrl+C / SIGTERM → 先 terminate，10 秒没退再 kill，避免 SQLite WAL 留半截。
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO
 
-from app.deploy import paths
+from app.deploy import desktop, paths
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -397,25 +402,102 @@ def _human_failure(services: list[Service], log_dir: Path) -> None:
     print("")
 
 
+def _destroy_window(window) -> None:
+    """窗口由守护线程关掉时用；关不掉也不该影响退出流程。"""
+    if window is None:
+        return
+    try:
+        window.destroy()
+    except Exception:                                # noqa: BLE001 - 窗口可能已被用户关掉
+        pass
+
+
+def supervise(
+    services: list[Service],
+    *,
+    env: dict[str, str],
+    log_dir: Path,
+    cwd: Path,
+    stopping: threading.Event,
+) -> int:
+    """守护循环：崩溃退避重启；连续 3 次起不来就停手并返回 ``EXIT_ENV``。
+
+    被搬到独立线程/独立回调里，是因为窗口模式下主线程必须留给 GUI 消息循环。
+    """
+    while not stopping.is_set():
+        now = time.time()
+        for service in services:
+            if service.failed:
+                continue
+            proc = service.proc
+            if proc is None or proc.poll() is None:
+                continue
+            code = proc.returncode
+            uptime = now - service.started_at
+            if uptime >= STABLE_SECONDS:
+                service.restarts = 0
+            service.restarts += 1
+            delay = backoff_delay(service.restarts)
+            if delay is None:
+                service.failed = True
+                service.proc = None
+                continue
+            service.next_start = now + delay
+            print(
+                f"[!] {service.label} 意外退出（代码 {code}），"
+                f"{delay} 秒后第 {service.restarts} 次重启"
+            )
+            service.proc = None
+        if all(item.failed for item in services):
+            _human_failure(services, log_dir)
+            return EXIT_ENV
+        for service in services:
+            if service.failed or service.proc is not None or service.next_start == 0:
+                continue
+            if time.time() >= service.next_start:
+                service.next_start = 0
+                # 重启时不再抢浏览器焦点：用户已经开过看板了
+                start(service, env=env, log_dir=log_dir, cwd=cwd, open_browser=False)
+        stopping.wait(1)
+    return EXIT_OK
+
+
+UI_NONE = "none"
+UI_WINDOW = "window"
+UI_BROWSER = "browser"
+
+
+def ui_mode(*, open_browser: bool, window: bool) -> str:
+    if not open_browser:
+        return UI_NONE
+    return UI_WINDOW if window else UI_BROWSER
+
+
 def run(
     *,
     root: Path | None = None,
     data_override: Path | None = None,
     open_browser: bool = True,
+    window: bool = True,
+    console_mode: str = desktop.CONSOLE_MINIMIZE,
     once: bool = False,
 ) -> int:
     root = Path(root) if root else paths.default_install_root()
     data = paths.data_dir(root, data_override)
     log_dir = paths.logs_dir(data)
     version = paths.read_current(root)
+    ui = ui_mode(open_browser=open_browser, window=window)
     lock = LauncherLock(root / "launcher.lock")
     if not lock.acquire():
-        port = paths.console_port(root)
-        url = f"http://127.0.0.1:{port}/"
+        url = desktop.console_url(paths.console_port(root))
         print(f"系统已经在运行了，已为你打开看板：{url}")
         print("（如果没反应，等两秒再双击一次；重复双击不会启动第二个进程。）")
-        if open_browser:
-            webbrowser.open(url)
+        if ui != UI_NONE:
+            if ui == UI_WINDOW:
+                # 第二实例只当窗口外壳：关掉窗口就退，不影响正在运行的系统
+                desktop.run_window(url, log=print)
+            else:
+                webbrowser.open(url)
         return EXIT_OK
 
     def _on_term(signum, frame):  # noqa: ANN001 - 标准信号签名
@@ -427,6 +509,29 @@ def run(
         pass
 
     services: list[Service] = []
+    stopping = threading.Event()
+    exits = {"code": EXIT_OK}
+    launcher_sink = RotatingSink(today_log_path(log_dir, "launcher"))
+
+    def log(text: str) -> None:
+        """启动器自己的日志：既回显也留档（窗口降级只在这里能看到）。"""
+        print(text)
+        launcher_sink.write((text + "\n").encode("utf-8"))
+
+    def guardian(window=None) -> int:
+        """窗口模式下的守护任务：GUI 起在别的线程，这里跑子进程守护。"""
+        try:
+            code = supervise(
+                services, env=env, log_dir=log_dir, cwd=src, stopping=stopping
+            )
+        except Exception:                            # noqa: BLE001 - 守护线程不能把进程带崩
+            log("[X] 守护循环异常退出，正在停止系统；详细原因见上面的输出与 data\\logs")
+            code = EXIT_ENV
+        exits["code"] = code
+        stopping.set()
+        _destroy_window(window)
+        return code
+
     try:
         if not version:
             raise StartupError(
@@ -469,53 +574,44 @@ def run(
                 "先双击 bin\\doctor.cmd 看 [X] 项；配置坏了就重新运行配置向导。日志在 data\\logs。",
             )
 
-        services = build_services(python=python, data=data, port=port, open_browser=open_browser)
+        # 看板只有在窗口模式之外才自己开浏览器：否则会和窗口抢焦点
+        services = build_services(
+            python=python, data=data, port=port, open_browser=(ui == UI_BROWSER)
+        )
         print("")
         print("AI 自动开票系统 正在运行")
-        print(f"  看板：http://127.0.0.1:{port}/（口令见看板窗口或 data\\console-token.txt）")
+        print(f"  看板：{desktop.console_url(port)}（口令见看板窗口或 data\\console-token.txt）")
         print("  关闭这个窗口 = 停止系统；日志在 data\\logs")
         print("")
         for service in services:
-            start(service, env=env, log_dir=log_dir, cwd=src, open_browser=open_browser)
+            start(service, env=env, log_dir=log_dir, cwd=src, open_browser=(ui == UI_BROWSER))
         if once:
             time.sleep(3)
             return EXIT_OK
 
-        while True:
-            now = time.time()
-            for service in services:
-                if service.failed:
-                    continue
-                proc = service.proc
-                if proc is None or proc.poll() is None:
-                    continue
-                code = proc.returncode
-                uptime = now - service.started_at
-                if uptime >= STABLE_SECONDS:
-                    service.restarts = 0
-                service.restarts += 1
-                delay = backoff_delay(service.restarts)
-                if delay is None:
-                    service.failed = True
-                    service.proc = None
-                    continue
-                service.next_start = now + delay
-                print(
-                    f"[!] {service.label} 意外退出（代码 {code}），"
-                    f"{delay} 秒后第 {service.restarts} 次重启"
-                )
-                service.proc = None
-            if all(item.failed for item in services):
-                _human_failure(services, log_dir)
-                return EXIT_ENV
-            for service in services:
-                if service.failed or service.proc is not None or service.next_start == 0:
-                    continue
-                if time.time() >= service.next_start:
-                    service.next_start = 0
-                    # 重启时不再抢浏览器焦点：用户已经开过看板了
-                    start(service, env=env, log_dir=log_dir, cwd=src, open_browser=False)
-            time.sleep(1)
+        url = desktop.console_url(port)
+        if ui == UI_WINDOW:
+            if not desktop.wait_until_ready(url):
+                log("[!] 看板 30 秒内没有应答，仍尝试打开窗口；起不来请看 data\\logs 下的 console 日志")
+            # 窗口出来之后控制台就没用了：按开关收起，出问题再从任务栏翻出来
+            desktop.apply_console_mode(console_mode)
+            result = desktop.run_window(url, log=log, task=guardian)
+            if result.kind == desktop.BACKEND_WEBVIEW:
+                print("[退出] 窗口已关闭，正在停止…")
+                return int(exits["code"])
+            log(f"[窗口] 已回退到默认浏览器（{result.reason}），本窗口继续在后台守护；Ctrl+C 停止")
+            thread = threading.Thread(target=guardian, name="launcher-guardian", daemon=True)
+            thread.start()
+        else:
+            thread = threading.Thread(target=guardian, name="launcher-guardian", daemon=True)
+            thread.start()
+
+        try:
+            while thread.is_alive() and not stopping.is_set():
+                stopping.wait(1)
+        except KeyboardInterrupt:
+            print("\n正在停止…")
+        return int(exits["code"])
     except StartupError as exc:
         print("")
         print(f"[X] 启动失败：{exc.message}")
@@ -525,11 +621,13 @@ def run(
         print("\n正在停止…")
         return EXIT_OK
     finally:
+        stopping.set()
         for service in services:
             stop(service)
         for service in services:
             if service.sink is not None:
                 service.sink.close()
+        launcher_sink.close()
         lock.release()
         print("已停止。")
 
@@ -538,13 +636,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.deploy.launcher", description="AI 自动开票系统 · 启动器")
     parser.add_argument("--root", help="安装根目录（默认 %%LOCALAPPDATA%%\\AIInvoice）")
     parser.add_argument("--data-dir", help="数据目录（默认取 install-state.json）")
-    parser.add_argument("--no-open-browser", action="store_true", help="启动时不自动打开看板")
+    parser.add_argument("--no-open-browser", action="store_true", help="启动时不打开看板（纯后台）")
+    parser.add_argument(
+        "--window",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="用原生窗口打开看板（默认；WebView2 不可用时回退默认浏览器）；--no-window 改用浏览器",
+    )
+    parser.add_argument(
+        "--console",
+        choices=desktop.CONSOLE_MODES,
+        default=desktop.CONSOLE_MINIMIZE,
+        help="窗口打开后怎么处理启动器的控制台（默认 minimize；排障用 keep）",
+    )
     parser.add_argument("--once", action="store_true", help="只拉起不守护（排障用）")
     args = parser.parse_args(argv)
     return run(
         root=Path(args.root) if args.root else None,
         data_override=Path(args.data_dir) if args.data_dir else None,
         open_browser=not args.no_open_browser,
+        window=args.window,
+        console_mode=args.console,
         once=args.once,
     )
 

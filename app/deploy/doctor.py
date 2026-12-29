@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from app.deploy import paths
+from app.deploy import desktop, paths
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -96,6 +96,34 @@ def check_deps(required: Iterable[str] = ("jsonschema", "cryptography", "aibot")
             {"missing": missing},
         )
     return Check("deps", "运行依赖", PASS, "jsonschema / cryptography / 企微 SDK 都在", "", EXIT_OK)
+
+
+def check_desktop(
+    *,
+    windows: bool | None = None,
+    runtime: str | None = None,
+    module_available: bool | None = None,
+) -> Check:
+    """桌面窗口能不能用；用不了也只是回退浏览器，所以永远不判失败。"""
+    backend = desktop.detect_backend(
+        window_requested=True,
+        windows=windows,
+        runtime=runtime,
+        module_available=module_available,
+    )
+    extra = {"backend": backend.kind, "webview2": backend.version}
+    if backend.kind == desktop.BACKEND_WEBVIEW:
+        return Check("desktop", "桌面窗口", PASS, backend.reason, "", EXIT_OK, extra)
+    return Check(
+        "desktop",
+        "桌面窗口",
+        WARN,
+        f"回退默认浏览器：{backend.reason}",
+        "不影响使用：启动时会用默认浏览器打开看板。想要原生窗口，"
+        "就装一次 WebView2 运行时（Windows 11 自带，Win10 随 Edge 更新）后重跑安装包。",
+        EXIT_ENV,
+        extra,
+    )
 
 
 def check_layout(root: str | Path, version: str | None = None) -> Check:
@@ -439,7 +467,7 @@ def run(
     config = Path(config_path) if config_path else paths.config_dir(data) / "config.json"
     key = Path(key_file) if key_file else paths.config_dir(data) / "config.key"
     store_path = store_file(data)
-    checks: list[Check] = [check_python(), check_deps()]
+    checks: list[Check] = [check_python(), check_deps(), check_desktop()]
     if require_install_layout:
         checks.append(check_layout(root_path))
     checks.extend([check_writable(data), check_disk(data)])
